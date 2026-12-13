@@ -111,6 +111,7 @@ function NeonPalletsRoot() {
   );
   const [tagPrintSelectedIds, setTagPrintSelectedIds] = useState<string[] | undefined>(undefined);
   const [markdownOpen, setMarkdownOpen] = useState(false);
+  const [markdownBoothFilter, setMarkdownBoothFilter] = useState<string | undefined>(undefined);
   const [priceSheetOpen, setPriceSheetOpen] = useState(false);
   const [inquiryOpen, setInquiryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -396,7 +397,10 @@ function NeonPalletsRoot() {
         setTagPrintSelectedIds(undefined);
         setTagPrintOpen(true);
       }}
-      onOpenMarkdownQueue={() => setMarkdownOpen(true)}
+      onOpenMarkdownQueue={() => {
+        setMarkdownBoothFilter(undefined);
+        setMarkdownOpen(true);
+      }}
       onOpenPriceSheet={() => setPriceSheetOpen(true)}
       onOpenCustomerInquiry={() => setInquiryOpen(true)}
       onOpenSettings={() => setSettingsOpen(true)}
@@ -423,7 +427,10 @@ function NeonPalletsRoot() {
             setTagPrintSelectedIds(selectedIds);
             setTagPrintOpen(true);
           }}
-          onOpenMarkdownQueue={() => setMarkdownOpen(true)}
+          onOpenMarkdownQueue={(boothFilter) => {
+            setMarkdownBoothFilter(boothFilter);
+            setMarkdownOpen(true);
+          }}
           onOpenAudits={() => {
             setAuditInitialPalletId(undefined);
             setAuditAutoOpenScanner(false);
@@ -587,13 +594,17 @@ function NeonPalletsRoot() {
           <MarkdownQueueModal
             isOpen={markdownOpen}
             defaultAgeDays={30}
+            initialBoothFilter={markdownBoothFilter}
             onOpenPrintTags={(ids) => {
               setMarkdownOpen(false);
               setTagPrintFilter('all');
               setTagPrintSelectedIds(ids);
               setTagPrintOpen(true);
             }}
-            onClose={() => setMarkdownOpen(false)}
+            onClose={() => {
+              setMarkdownOpen(false);
+              setMarkdownBoothFilter(undefined);
+            }}
           />
         )}
         {priceSheetOpen && (

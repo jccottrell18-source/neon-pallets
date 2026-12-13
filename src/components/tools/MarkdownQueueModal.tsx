@@ -5,7 +5,9 @@ import {
   CheckSquare,
   Clock,
   Printer,
+  Search,
   Square,
+  Store,
   Tag,
   TrendingDown,
   X,
@@ -13,17 +15,25 @@ import {
 import { useInventory } from '../../state/InventoryContext';
 import type { PalletItem } from '../../types';
 import { getRenderableImageSrc, parseImageUrls } from '../../utils/imageUtils';
+import {
+  formatBoothOptionLabel,
+  isItemInBoothScope,
+  normalizeBoothNumber,
+} from '../../utils/storeDirectory';
 
 interface MarkdownQueueModalProps {
   isOpen: boolean;
   defaultAgeDays?: number;
+  initialBoothFilter?: string;
   onOpenPrintTags?: (itemIds: string[]) => void;
   onClose: () => void;
 }
 
 type MarkdownStrategy =
+  | 'manual'
   | 'off_15'
   | 'off_25'
+  | 'up_10'
   | 'msrp_60'
   | 'msrp_50'
   | 'custom_off'
@@ -40,17 +50,25 @@ export function getDaysInStock(item: PalletItem): number {
 export default function MarkdownQueueModal({
   isOpen,
   defaultAgeDays = 30,
+  initialBoothFilter,
   onOpenPrintTags,
   onClose,
 }: MarkdownQueueModalProps) {
-  const { items, pallets, upsertItems, createSnapshot } = useInventory();
+  const { items, pallets, stores, upsertItems, createSnapshot } = useInventory();
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  const [minAgeDays, setMinAgeDays] = useState<number>(defaultAgeDays);
-  const [strategy, setStrategy] = useState<MarkdownStrategy>('off_15');
+  const [boothFilter, setBoothFilter] = useState<string>(initialBoothFilter || 'ALL');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [minAgeDays, setMinAgeDays] = useState<number>(
+    initialBoothFilter ? 0 : defaultAgeDays
+  );
+  const [strategy, setStrategy] = useState<MarkdownStrategy>(
+    initialBoothFilter ? 'manual' : 'off_15'
+  );
   const [customPercent, setCustomPercent] = useState<string>('20');
   const [respectCostFloor, setRespectCostFloor] = useState<boolean>(true);
   const [appendTagNote, setAppendTagNote] = useState<boolean>(true);
+  const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [isApplying, setIsApplying] = useState<boolean>(false);
 
@@ -66,52 +84,90 @@ export default function MarkdownQueueModal({
     [items]
   );
 
+  const boothScopedItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return activeItems.filter((i) => {
+      if (boothFilter === '__UNASSIGNED__') {
+        if (normalizeBoothNumber(i.boothNumber)) return false;
+      } else if (boothFilter !== 'ALL') {
+        if (!isItemInBoothScope(i.boothNumber, boothFilter)) return false;
+      }
+      if (q) {
+        const palName = pallets.find((p) => p.id === i.palletId)?.name || '';
+        return (
+          i.name.toLowerCase().includes(q) ||
+          i.sku.toLowerCase().includes(q) ||
+          palName.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [activeItems, boothFilter, searchQuery, pallets]);
+
   const counts = useMemo(
     () => ({
-      all: activeItems.length,
-      d14: activeItems.filter((i) => getDaysInStock(i) >= 14).length,
-      d30: activeItems.filter((i) => getDaysInStock(i) >= 30).length,
-      d60: activeItems.filter((i) => getDaysInStock(i) >= 60).length,
+      all: boothScopedItems.length,
+      d14: boothScopedItems.filter((i) => getDaysInStock(i) >= 14).length,
+      d30: boothScopedItems.filter((i) => getDaysInStock(i) >= 30).length,
+      d60: boothScopedItems.filter((i) => getDaysInStock(i) >= 60).length,
     }),
-    [activeItems]
+    [boothScopedItems]
   );
 
   useEffect(() => {
     if (!isOpen) return;
-    if (defaultAgeDays >= 30 && counts.d30 === 0 && counts.d14 > 0) {
-      setMinAgeDays(14);
-    } else if (defaultAgeDays >= 14 && counts.d14 === 0 && counts.d30 === 0) {
+    setPriceOverrides({});
+    setSearchQuery('');
+    if (initialBoothFilter) {
+      setBoothFilter(initialBoothFilter);
       setMinAgeDays(0);
+      setStrategy('manual');
+      setAppendTagNote(false);
     } else {
-      setMinAgeDays(defaultAgeDays);
+      setBoothFilter('ALL');
+      setStrategy('off_15');
+      setAppendTagNote(true);
+      if (defaultAgeDays >= 30 && counts.d30 === 0 && counts.d14 > 0) {
+        setMinAgeDays(14);
+      } else if (defaultAgeDays >= 14 && counts.d14 === 0 && counts.d30 === 0) {
+        setMinAgeDays(0);
+      } else {
+        setMinAgeDays(defaultAgeDays);
+      }
     }
-  }, [isOpen, defaultAgeDays, counts.d14, counts.d30]);
+  }, [isOpen, initialBoothFilter, defaultAgeDays]);
 
   const qualifyingItems = useMemo(() => {
-    return activeItems
+    return boothScopedItems
       .filter((i) => getDaysInStock(i) >= minAgeDays)
       .sort((a, b) => getDaysInStock(b) - getDaysInStock(a));
-  }, [activeItems, minAgeDays]);
+  }, [boothScopedItems, minAgeDays]);
 
   useEffect(() => {
     setSelectedIds(qualifyingItems.map((i) => i.id));
   }, [qualifyingItems]);
 
   const computeProposedPrice = (item: PalletItem): number => {
+    if (priceOverrides[item.id] !== undefined && Number.isFinite(priceOverrides[item.id])) {
+      return Math.max(0, Math.round(priceOverrides[item.id] * 100) / 100);
+    }
+
     const current = Number(item.resaleValue) || 0;
     const msrp = Number(item.msrp) || 0;
     const cost = Number(item.costBasis) || 0;
     const pct = Math.max(0, Math.min(100, parseFloat(customPercent) || 0));
 
     let next = current;
-    if (strategy === 'off_15') next = current * 0.85;
+    if (strategy === 'manual') next = current;
+    else if (strategy === 'off_15') next = current * 0.85;
     else if (strategy === 'off_25') next = current * 0.75;
+    else if (strategy === 'up_10') next = current * 1.1;
     else if (strategy === 'msrp_60') next = msrp > 0 ? msrp * 0.6 : current * 0.75;
     else if (strategy === 'msrp_50') next = msrp > 0 ? msrp * 0.5 : current * 0.65;
     else if (strategy === 'custom_off') next = current * (1 - pct / 100);
     else if (strategy === 'custom_msrp') next = msrp > 0 ? msrp * (pct / 100) : current;
 
-    if (respectCostFloor && cost > 0 && next < cost) {
+    if (respectCostFloor && strategy !== 'manual' && cost > 0 && next < cost) {
       next = cost;
     }
     return Math.max(0, Math.round(next * 100) / 100);
@@ -120,10 +176,14 @@ export default function MarkdownQueueModal({
   const getNoteText = (): string => {
     const pct = Math.max(0, Math.min(100, parseFloat(customPercent) || 0));
     switch (strategy) {
+      case 'manual':
+        return 'Price Adjusted';
       case 'off_15':
         return 'Markdown -15%';
       case 'off_25':
         return 'Markdown -25%';
+      case 'up_10':
+        return 'Price +10%';
       case 'msrp_60':
         return '60% MSRP Clearance';
       case 'msrp_50':
@@ -151,7 +211,27 @@ export default function MarkdownQueueModal({
           belowCost: cost > 0 && proposed < cost,
         };
       });
-  }, [qualifyingItems, selectedIds, strategy, customPercent, respectCostFloor]);
+  }, [qualifyingItems, selectedIds, strategy, customPercent, respectCostFloor, priceOverrides]);
+
+  const summaryTotals = useMemo(() => {
+    let currentTotal = 0;
+    let proposedTotal = 0;
+    let costTotal = 0;
+    let changedCount = 0;
+    for (const r of selectedRows) {
+      currentTotal += r.current * r.qty;
+      proposedTotal += r.proposed * r.qty;
+      costTotal += r.cost * r.qty;
+      if (Math.abs(r.proposed - r.current) >= 0.01) changedCount += 1;
+    }
+    return {
+      currentTotal,
+      proposedTotal,
+      costTotal,
+      estProfit: proposedTotal - costTotal,
+      changedCount,
+    };
+  }, [selectedRows]);
 
   const handleApply = async (reprintTags: boolean) => {
     if (selectedRows.length === 0 || isApplying) return;
@@ -204,10 +284,10 @@ export default function MarkdownQueueModal({
             </div>
             <div className="min-w-0">
               <h1 id="markdown-queue-modal-title" className="text-base sm:text-lg font-bold text-white truncate">
-                Stale Stock &amp; 1-Click Markdown Queue ({qualifyingItems.length})
+                Mass Price Editor &amp; Stale Markdown ({qualifyingItems.length})
               </h1>
               <p className="text-xs text-slate-400 truncate">
-                Discount aging inventory with cost-floor protection &amp; instant tag re-printing
+                Reprice active inventory by Store / Booth across all pallets · live Cost Basis vs Current vs New comparison
               </p>
             </div>
           </div>
@@ -223,14 +303,49 @@ export default function MarkdownQueueModal({
 
         {/* Controls */}
         <div className="p-4 sm:px-6 bg-[#0f172a] border-b border-slate-800 space-y-3 text-xs shrink-0 min-w-0">
+          {/* Store / Booth Filter across ALL pallets + Search */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+            <label className="flex items-center gap-2 text-slate-300 min-w-0">
+              <Store className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
+              <select
+                aria-label="Filter active stock by store or booth location"
+                value={boothFilter}
+                onChange={(e) => {
+                  setBoothFilter(e.target.value);
+                  setPriceOverrides({});
+                }}
+                className="flex-1 min-w-0 w-full max-w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white font-semibold"
+              >
+                <option value="ALL">All Store Locations &amp; Backstock</option>
+                <option value="__UNASSIGNED__">Unassigned Backstock Only</option>
+                {stores.map((s) => (
+                  <option key={s.boothNumber} value={s.boothNumber}>
+                    {formatBoothOptionLabel(s)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="relative min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="Filter items by SKU, name, or pallet"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter by SKU, item name, or pallet..."
+                className="w-full min-w-0 pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+              />
+            </div>
+          </div>
+
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <Clock className="w-4 h-4 text-amber-300 mr-1" aria-hidden="true" />
               {[
+                { days: 0, label: `All Active (${counts.all})` },
                 { days: 14, label: `14d+ (${counts.d14})` },
                 { days: 30, label: `30d+ (${counts.d30})` },
                 { days: 60, label: `60d+ (${counts.d60})` },
-                { days: 0, label: `All Active (${counts.all})` },
               ].map((opt) => (
                 <button
                   key={opt.days}
@@ -250,8 +365,10 @@ export default function MarkdownQueueModal({
             <div className="flex flex-wrap items-center gap-1.5">
               <Tag className="w-4 h-4 text-lime-300 mr-1" aria-hidden="true" />
               {[
+                { id: 'manual' as const, label: 'Manual / Custom' },
                 { id: 'off_15' as const, label: '-15%' },
                 { id: 'off_25' as const, label: '-25%' },
+                { id: 'up_10' as const, label: '+10%' },
                 { id: 'msrp_60' as const, label: '60% MSRP' },
                 { id: 'msrp_50' as const, label: '50% MSRP' },
                 { id: 'custom_off' as const, label: 'Custom % Off' },
@@ -260,7 +377,10 @@ export default function MarkdownQueueModal({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setStrategy(opt.id)}
+                  onClick={() => {
+                    setStrategy(opt.id);
+                    setPriceOverrides({});
+                  }}
                   className={`px-2.5 py-1.5 rounded-xl font-bold border cursor-pointer ${
                     strategy === opt.id
                       ? 'bg-amber-400 text-slate-950 border-amber-300'
@@ -334,21 +454,23 @@ export default function MarkdownQueueModal({
             const cost = Number(item.costBasis) || 0;
             const current = Number(item.resaleValue) || 0;
             const proposed = computeProposedPrice(item);
+            const delta = Number((proposed - current).toFixed(2));
             const margin = proposed - cost;
             const belowCost = cost > 0 && proposed < cost;
             const pal = pallets.find((p) => p.id === item.palletId);
             const imgSrc = getRenderableImageSrc(parseImageUrls(item.imageUrl)[0]);
+            const boothNorm = normalizeBoothNumber(item.boothNumber);
 
             return (
-              <label
+              <div
                 key={item.id}
-                className={`p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs cursor-pointer ${
+                className={`p-3 rounded-xl border flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs ${
                   checked
                     ? 'bg-amber-500/10 border-amber-400/40'
                     : 'bg-[#11182c] border-slate-800 opacity-70'
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={checked}
@@ -371,42 +493,100 @@ export default function MarkdownQueueModal({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-mono text-cyan-300 font-bold">{item.sku}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-bold">
-                        {days}d in stock
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200 font-mono text-[10px]">
+                        {boothNorm || 'Backstock'}
                       </span>
-                      {pal && <span className="text-slate-400">{pal.name}</span>}
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-bold">
+                        {days}d
+                      </span>
+                      {pal && <span className="text-slate-400 truncate">{pal.name}</span>}
                     </div>
                     <div className="font-semibold text-white truncate">{item.name}</div>
                   </div>
-                </div>
+                </label>
 
-                <div className="flex flex-wrap items-center gap-3 shrink-0 font-mono pl-7 sm:pl-0">
-                  <span className="text-slate-400">Cost ${cost.toFixed(2)}</span>
-                  <span className="line-through text-slate-500">${current.toFixed(2)}</span>
-                  <span className="text-lime-300 font-bold">${proposed.toFixed(2)}</span>
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0 font-mono pl-7 lg:pl-0">
+                  <span className="text-cyan-300" title="MSRP-weighted Cost Basis paid per unit">
+                    COGS ${cost.toFixed(2)}
+                  </span>
+                  <span className="text-slate-400" title="Currently listed asking price">
+                    Now{' '}
+                    <span className={Math.abs(delta) >= 0.01 ? 'line-through text-slate-500' : 'text-slate-200'}>
+                      ${current.toFixed(2)}
+                    </span>
+                  </span>
+                  <label className="inline-flex items-center gap-1 text-lime-300 font-bold">
+                    <span className="text-[10px] uppercase text-slate-400">New $</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      aria-label={`New asking price for ${item.name}`}
+                      value={proposed}
+                      onChange={(e) => {
+                        const val = Math.max(0, Number(e.target.value) || 0);
+                        setPriceOverrides((prev) => ({ ...prev, [item.id]: val }));
+                        if (!selectedIds.includes(item.id)) {
+                          setSelectedIds((prev) => [...prev, item.id]);
+                        }
+                      }}
+                      className="w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
+                    />
+                  </label>
+                  {Math.abs(delta) >= 0.01 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        delta < 0
+                          ? 'bg-amber-400/20 text-amber-300'
+                          : 'bg-lime-400/20 text-lime-300'
+                      }`}
+                    >
+                      {delta > 0 ? '+' : ''}
+                      ${delta.toFixed(2)}
+                    </span>
+                  )}
                   {belowCost ? (
                     <span className="text-rose-400 font-bold inline-flex items-center gap-1">
                       <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
                       -${Math.abs(margin).toFixed(2)}
                     </span>
                   ) : (
-                    <span className="text-cyan-300">+${margin.toFixed(2)}</span>
+                    <span className="text-emerald-300 font-bold" title="Estimated profit above Cost Basis">
+                      +${margin.toFixed(2)}
+                    </span>
                   )}
                 </div>
-              </label>
+              </div>
             );
           })}
           {qualifyingItems.length === 0 && (
             <p className="text-xs text-slate-500 text-center py-10">
-              No active items aging {minAgeDays}+ days.
+              No active items match this store location and age filter.
             </p>
           )}
         </div>
 
         {/* Footer */}
         <footer className="px-4 sm:px-6 py-4 bg-[#11182c] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="text-xs text-slate-300">
-            Selected: <strong className="text-white">{selectedRows.length}</strong> listing(s)
+          <div className="text-xs text-slate-300 space-y-0.5">
+            <div>
+              Selected: <strong className="text-white">{selectedRows.length}</strong> listing(s)
+              {summaryTotals.changedCount > 0 && (
+                <span className="text-amber-300 font-mono">
+                  {' '}
+                  · {summaryTotals.changedCount} price change(s)
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] font-mono text-slate-400">
+              Listed ${summaryTotals.currentTotal.toFixed(2)} →{' '}
+              <span className="text-lime-300 font-bold">${summaryTotals.proposedTotal.toFixed(2)}</span>
+              {' · '}COGS ${summaryTotals.costTotal.toFixed(2)}
+              {' · '}Est. Profit{' '}
+              <span className={summaryTotals.estProfit >= 0 ? 'text-emerald-300' : 'text-rose-400'}>
+                {summaryTotals.estProfit >= 0 ? '+' : '-'}${Math.abs(summaryTotals.estProfit).toFixed(2)}
+              </span>
+            </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <button

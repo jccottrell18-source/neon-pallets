@@ -97,12 +97,59 @@ export function getPalletLandedCost(pallet: PalletWithLandedCost | null | undefi
 const UNSALVAGEABLE_CONDITION_RE =
   /^(damaged|broken|unsalvageable|salvage|defective|parts\s*only|scrap)$/i;
 
+export function isUnsalvageableCondition(condition?: string | null): boolean {
+  return UNSALVAGEABLE_CONDITION_RE.test(String(condition || '').trim());
+}
+
 export function isItemUnsalvageableForCogs(item: ItemWithPrice | null | undefined): boolean {
   if (!item) return false;
   if (item.unsalvageable === true) return true;
   if (item.status === 'Damaged') return true;
-  if (UNSALVAGEABLE_CONDITION_RE.test(String(item.condition || '').trim())) return true;
+  if (isUnsalvageableCondition(item.condition)) return true;
   return false;
+}
+
+/**
+ * Synchronizes `condition` and `unsalvageable` flags whenever an item's status changes
+ * to or from `'Damaged'`.
+ * - Marking an item `'Damaged'` sets `unsalvageable: true` and `condition: 'Damaged'` ($0 COGS).
+ * - Moving a previously Damaged item back to `'Active'` / `'Sold'` (e.g. after repair) clears
+ *   `unsalvageable: false` and converts `'Damaged'` condition to `'Repaired / Good'` so
+ *   weighted COGS immediately restores its proportional share of pallet landed cost.
+ */
+export function applyStatusCogsTransition<T extends ItemWithPrice>(
+  prevItem: T,
+  nextStatus: string,
+  overrides?: { condition?: string; unsalvageable?: boolean }
+): { condition: string; unsalvageable: boolean } {
+  const baseCondition = String(overrides?.condition ?? prevItem.condition ?? 'New').trim() || 'New';
+
+  if (nextStatus === 'Damaged') {
+    return {
+      condition: 'Damaged',
+      unsalvageable: true,
+    };
+  }
+
+  const wasDamagedOrUnsalvageable =
+    prevItem.status === 'Damaged' ||
+    prevItem.unsalvageable === true ||
+    isUnsalvageableCondition(prevItem.condition);
+
+  if (wasDamagedOrUnsalvageable && nextStatus !== 'Damaged') {
+    const cleanedCondition = isUnsalvageableCondition(baseCondition)
+      ? 'Repaired / Good'
+      : baseCondition;
+    return {
+      condition: cleanedCondition,
+      unsalvageable: overrides?.unsalvageable === true && prevItem.status !== 'Damaged' ? true : false,
+    };
+  }
+
+  return {
+    condition: baseCondition,
+    unsalvageable: Boolean(overrides?.unsalvageable ?? prevItem.unsalvageable),
+  };
 }
 
 export function getAllocableUnitMsrp(

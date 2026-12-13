@@ -39,11 +39,13 @@ import {
   type PalletItem,
 } from '../../types';
 import {
+  applyStatusCogsTransition,
   calculateSingleItemWeightedCost,
   calculateWeightedCosts,
   getPalletLandedCost,
   getPalletLandedCostBreakdown,
   isItemUnsalvageableForCogs,
+  isUnsalvageableCondition,
 } from '../../utils/costCalculator';
 import {
   compressFileForIntakeSinglePass,
@@ -285,11 +287,24 @@ export default function PalletDetailView({
 
   const handleRecalculateCogsNow = async () => {
     const cost = getPalletLandedCost(pallet);
-    const reweighted = calculateWeightedCosts(palletItems, cost, { zeroWeightDamaged });
+    let healedCount = 0;
+    const normalizedItems = palletItems.map((it) => {
+      if (it.status === 'Active' && (it.unsalvageable === true || isUnsalvageableCondition(it.condition))) {
+        healedCount += 1;
+        return {
+          ...it,
+          unsalvageable: false,
+          condition: isUnsalvageableCondition(it.condition) ? 'Repaired / Good' : it.condition,
+          dateUpdated: new Date().toISOString(),
+        };
+      }
+      return it;
+    });
+    const reweighted = calculateWeightedCosts(normalizedItems, cost, { zeroWeightDamaged });
     await upsertItems(reweighted);
     setNotice({
       tone: 'info',
-      text: `Recalculated MSRP-weighted COGS for ${reweighted.length} item(s) against ${fmtUsd(cost)} landed cost.`,
+      text: `Recalculated MSRP-weighted COGS for ${reweighted.length} item(s) against ${fmtUsd(cost)} landed cost${healedCount > 0 ? ` (restored ${healedCount} repaired Active item(s))` : ''}.`,
     });
   };
 
@@ -401,20 +416,51 @@ export default function PalletDetailView({
   };
 
   const handleSaveBulkGrid = async () => {
-    const editedList = Object.values(gridEdits).map((it) =>
-      it.status === 'Sold' ? ensureSoldDate(it) : it
-    );
+    const nowIso = new Date().toISOString();
+    const origMap = new Map(palletItems.map((it) => [it.id, it]));
+    let shouldRecalcCogs = false;
+
+    const editedList = Object.values(gridEdits).map((it) => {
+      const orig = origMap.get(it.id) || it;
+      const transitioned = applyStatusCogsTransition(orig, it.status, {
+        condition: it.condition,
+        unsalvageable: it.unsalvageable,
+      });
+      const nextRow: PalletItem = {
+        ...it,
+        condition: transitioned.condition,
+        unsalvageable: transitioned.unsalvageable,
+        dateUpdated: nowIso,
+      };
+      if (
+        isItemUnsalvageableForCogs(orig) !== isItemUnsalvageableForCogs(nextRow) ||
+        Number(orig.msrp || 0) !== Number(nextRow.msrp || 0) ||
+        Math.max(1, Number(orig.quantity) || 1) !== Math.max(1, Number(nextRow.quantity) || 1)
+      ) {
+        shouldRecalcCogs = true;
+      }
+      return nextRow.status === 'Sold' ? ensureSoldDate(nextRow) : nextRow;
+    });
+
     if (editedList.length > 0) {
-      await upsertItems(
-        editedList.map((it) => ({
-          ...it,
-          dateUpdated: new Date().toISOString(),
-        }))
-      );
+      const landedCost = getPalletLandedCost(pallet);
+      if (shouldRecalcCogs && landedCost > 0) {
+        const editedMap = new Map(editedList.map((r) => [r.id, r]));
+        const merged = palletItems.map((pItem) => editedMap.get(pItem.id) || pItem);
+        const reweighted = calculateWeightedCosts(merged, landedCost, { zeroWeightDamaged });
+        await upsertItems(reweighted);
+      } else {
+        await upsertItems(editedList);
+      }
     }
     setBulkGridMode(false);
     setGridEdits({});
-    setNotice({ tone: 'info', text: `Saved ${editedList.length} grid row(s).` });
+    setNotice({
+      tone: 'info',
+      text: shouldRecalcCogs
+        ? `Saved ${editedList.length} grid row(s) & recalculated MSRP-weighted COGS.`
+        : `Saved ${editedList.length} grid row(s).`,
+    });
   };
 
   const handleMassMove = async () => {
@@ -442,14 +488,18 @@ export default function PalletDetailView({
           : undefined;
     if (cleanBooth) await upsertStore({ boothNumber: cleanBooth });
 
+    let shouldRecalcCogs = false;
     const updated = palletItems
       .filter((it) => selectedIds.includes(it.id))
       .map((it) => {
         const nextStatus = (bulkEditStatus || it.status) as ItemStatus;
         const baseSku = getBaseSku(it.sku);
+        const transitioned = applyStatusCogsTransition(it, nextStatus);
         let row: PalletItem = {
           ...it,
           status: nextStatus,
+          condition: transitioned.condition,
+          unsalvageable: transitioned.unsalvageable,
           sku: `${baseSku}${getStatusSkuSuffix(nextStatus)}`,
           ...(cleanBooth !== undefined ? { boothNumber: cleanBooth } : {}),
           ...(pct !== null && Number.isFinite(pct)
@@ -461,12 +511,28 @@ export default function PalletDetailView({
           dateUpdated: nowIso,
         };
         if (row.status === 'Sold') row = ensureSoldDate(row);
+        if (isItemUnsalvageableForCogs(it) !== isItemUnsalvageableForCogs(row)) {
+          shouldRecalcCogs = true;
+        }
         return row;
       });
-    await upsertItems(updated);
+    const landedCost = getPalletLandedCost(pallet);
+    if (shouldRecalcCogs && landedCost > 0) {
+      const updatedMap = new Map(updated.map((r) => [r.id, r]));
+      const merged = palletItems.map((pItem) => updatedMap.get(pItem.id) || pItem);
+      const reweighted = calculateWeightedCosts(merged, landedCost, { zeroWeightDamaged });
+      await upsertItems(reweighted);
+    } else {
+      await upsertItems(updated);
+    }
     setSelectedIds([]);
     setShowBulkEditModal(false);
-    setNotice({ tone: 'info', text: `Updated ${updated.length} selected item(s).` });
+    setNotice({
+      tone: 'info',
+      text: shouldRecalcCogs
+        ? `Updated ${updated.length} selected item(s) & recalculated pallet COGS.`
+        : `Updated ${updated.length} selected item(s).`,
+    });
   };
 
   const handleMassDelete = async () => {
@@ -902,13 +968,21 @@ export default function PalletDetailView({
                   <th scope="col" className="p-2.5">Status</th>
                   <th scope="col" className="p-2.5">Qty</th>
                   <th scope="col" className="p-2.5">MSRP</th>
-                  <th scope="col" className="p-2.5">COGS</th>
-                  <th scope="col" className="p-2.5">Asking</th>
+                  <th scope="col" className="p-2.5">Cost Basis</th>
+                  <th scope="col" className="p-2.5">Current Ask</th>
+                  <th scope="col" className="p-2.5">New Ask ($)</th>
+                  <th scope="col" className="p-2.5">Est. Profit</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
                 {filteredItems.map((it) => {
                   const row = gridEdits[it.id] || it;
+                  const origAsk = Number(it.resaleValue) || 0;
+                  const newAsk = Number(row.resaleValue) || 0;
+                  const rowCost = Number(row.costBasis) || 0;
+                  const delta = Number((newAsk - origAsk).toFixed(2));
+                  const estProfit = Number((newAsk - rowCost).toFixed(2));
+                  const belowCost = rowCost > 0 && newAsk < rowCost;
                   const patchRow = (patch: Partial<PalletItem>) =>
                     setGridEdits((prev) => ({
                       ...prev,
@@ -994,15 +1068,40 @@ export default function PalletDetailView({
                           className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-cyan-300"
                         />
                       </td>
+                      <td className="p-1.5 font-mono text-slate-400 whitespace-nowrap">
+                        {fmtUsd(origAsk)}
+                      </td>
                       <td className="p-1.5">
-                        <input
-                          aria-label={`Asking price for ${it.name}`}
-                          type="number"
-                          step="0.01"
-                          value={row.resaleValue}
-                          onChange={(e) => patchRow({ resaleValue: Number(e.target.value) || 0 })}
-                          className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-lime-300"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            aria-label={`Asking price for ${it.name}`}
+                            type="number"
+                            step="0.01"
+                            value={row.resaleValue}
+                            onChange={(e) => patchRow({ resaleValue: Number(e.target.value) || 0 })}
+                            className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-lime-300"
+                          />
+                          {Math.abs(delta) >= 0.01 && (
+                            <span
+                              className={`text-[10px] font-mono px-1 rounded whitespace-nowrap ${
+                                delta < 0
+                                  ? 'bg-amber-400/20 text-amber-300'
+                                  : 'bg-lime-400/20 text-lime-300'
+                              }`}
+                            >
+                              {delta > 0 ? '+' : ''}
+                              {delta.toFixed(0)}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td
+                        className={`p-1.5 font-mono font-bold whitespace-nowrap ${
+                          belowCost ? 'text-rose-400' : 'text-emerald-300'
+                        }`}
+                      >
+                        {estProfit >= 0 ? '+' : '-'}
+                        {fmtUsd(Math.abs(estProfit))}
                       </td>
                     </tr>
                   );

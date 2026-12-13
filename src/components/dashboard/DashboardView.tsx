@@ -59,7 +59,7 @@ export interface DashboardViewProps {
   onOpenBoothsTransfer: () => void;
   onOpenSalesReconcile: (tab?: 'reconcile' | 'cash_sale' | 'history') => void;
   onOpenTagPrint: (filter?: 'active' | 'unprinted' | 'recent' | 'all', selectedIds?: string[]) => void;
-  onOpenMarkdownQueue: () => void;
+  onOpenMarkdownQueue: (boothFilter?: string) => void;
   onOpenAudits: () => void;
 }
 
@@ -812,7 +812,7 @@ export default function DashboardView({
 
         <button
           type="button"
-          onClick={onOpenMarkdownQueue}
+          onClick={() => onOpenMarkdownQueue()}
           className="rounded-2xl border border-amber-400/25 bg-[#11182c] hover:border-amber-400/50 p-3.5 text-left transition-colors cursor-pointer"
         >
           <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300 flex items-center justify-between">
@@ -847,28 +847,41 @@ export default function DashboardView({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           {boothBreakdown.map((b) => (
-            <button
+            <div
               key={b.boothKey || 'unassigned'}
-              type="button"
-              onClick={() => {
-                setInvBooth(b.boothKey || 'Unassigned');
-                setSectionTab('inventory');
-              }}
-              className="rounded-xl border border-slate-800 bg-slate-900/70 hover:border-cyan-400/40 p-3 text-left transition-colors cursor-pointer"
+              className="rounded-xl border border-slate-800 bg-slate-900/70 hover:border-cyan-400/40 p-3 text-left transition-colors flex flex-col justify-between gap-2"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-white truncate">{b.label}</span>
-                {b.boothKey && (
-                  <span className="px-2 py-0.5 rounded-full bg-cyan-400/10 border border-cyan-400/30 text-[10px] font-mono text-cyan-300 shrink-0">
-                    {b.boothKey}
-                  </span>
-                )}
-              </div>
-              <div className="mt-2 flex items-baseline justify-between text-xs font-mono tabular-nums">
-                <span className="text-cyan-300">{b.activeUnits} active ({fmtUsd(b.activeValue)})</span>
-                <span className="text-lime-300">{b.soldUnits} sold</span>
-              </div>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInvBooth(b.boothKey || 'Unassigned');
+                  setSectionTab('inventory');
+                }}
+                className="text-left cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-white truncate">{b.label}</span>
+                  {b.boothKey && (
+                    <span className="px-2 py-0.5 rounded-full bg-cyan-400/10 border border-cyan-400/30 text-[10px] font-mono text-cyan-300 shrink-0">
+                      {b.boothKey}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2 flex items-baseline justify-between text-xs font-mono tabular-nums">
+                  <span className="text-cyan-300">{b.activeUnits} active ({fmtUsd(b.activeValue)})</span>
+                  <span className="text-lime-300">{b.soldUnits} sold</span>
+                </div>
+              </button>
+              {b.activeUnits > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenMarkdownQueue(b.boothKey || '__UNASSIGNED__')}
+                  className="w-full py-1.5 px-2 rounded-lg bg-amber-400/10 hover:bg-amber-400/20 border border-amber-400/30 text-amber-200 text-[11px] font-bold cursor-pointer"
+                >
+                  Mass Edit Store Prices
+                </button>
+              )}
+            </div>
           ))}
         </div>
 

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyStatusCogsTransition,
   calculateSingleItemWeightedCost,
   calculateWeightedCosts,
   getPalletLandedCost,
   getPalletLandedCostBreakdown,
+  isItemUnsalvageableForCogs,
   type ItemWithPrice,
 } from '../../src/utils/costCalculator';
 import {
@@ -72,6 +74,49 @@ describe('costCalculator: 4-component landed cost & MSRP-weighted COGS', () => {
     expect(weighted[2].costBasis).toBe(0);
 
     expect(calculateSingleItemWeightedCost(100, [{ msrp: 100, quantity: 1 }], 200, 1)).toBe(100);
+  });
+
+  it('restores COGS eligibility when a Damaged item is repaired and marked Active again', () => {
+    const damagedMower: ItemWithPrice = {
+      id: 'mower-1',
+      msrp: 400,
+      quantity: 1,
+      status: 'Damaged',
+      condition: 'Damaged',
+      unsalvageable: true,
+      costBasis: 0,
+    };
+    const drill: ItemWithPrice = {
+      id: 'drill-1',
+      msrp: 400,
+      quantity: 1,
+      status: 'Active',
+      condition: 'New',
+      unsalvageable: false,
+      costBasis: 400,
+    };
+
+    // Before repair: mower gets $0 COGS, drill absorbs 100% ($400)
+    const before = calculateWeightedCosts([damagedMower, drill], 400);
+    expect(before[0].costBasis).toBe(0);
+    expect(before[1].costBasis).toBe(400);
+
+    // After repair: transition Damaged -> Active clears unsalvageable & Damaged condition
+    const transitioned = applyStatusCogsTransition(damagedMower, 'Active');
+    expect(transitioned.unsalvageable).toBe(false);
+    expect(transitioned.condition).toBe('Repaired / Good');
+
+    const repairedMower: ItemWithPrice = {
+      ...damagedMower,
+      status: 'Active',
+      ...transitioned,
+    };
+    expect(isItemUnsalvageableForCogs(repairedMower)).toBe(false);
+
+    // Recalculated COGS splits $400 evenly ($200 each)
+    const after = calculateWeightedCosts([repairedMower, drill], 400);
+    expect(after[0].costBasis).toBe(200);
+    expect(after[1].costBasis).toBe(200);
   });
 });
 

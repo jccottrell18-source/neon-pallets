@@ -37,6 +37,13 @@ import {
 } from '../../types';
 import { extractItemBrand } from '../../utils/brandHelper';
 import {
+  applyStatusCogsTransition,
+  calculateWeightedCosts,
+  getPalletLandedCost,
+  isItemUnsalvageableForCogs,
+  isUnsalvageableCondition,
+} from '../../utils/costCalculator';
+import {
   appendImageUrlToField,
   compressFileForIntakeSinglePass,
   getRenderableImageSrc,
@@ -69,8 +76,17 @@ export default function ItemDetailsModal({
   pallet,
   onClose,
 }: ItemDetailsModalProps) {
-  const { items: allItems, pallets, stores, settings, updateItem, deleteItems, splitItem, upsertStore } =
-    useInventory();
+  const {
+    items: allItems,
+    pallets,
+    stores,
+    settings,
+    updateItem,
+    upsertItems,
+    deleteItems,
+    splitItem,
+    upsertStore,
+  } = useInventory();
 
   const resolvedPallet = useMemo(
     () => pallet || pallets.find((p) => p.id === item?.palletId),
@@ -269,16 +285,26 @@ export default function ItemDetailsModal({
             : Number(resaleValue) || 0
           : null;
 
+      const parsedMsrp = Math.max(0, Number(msrp) || 0);
+      const parsedResale = Math.max(0, Number(resaleValue) || 0);
+      const parsedCost = Math.max(0, Number(costBasis) || 0);
+      const parsedQty = Math.max(1, Math.round(Number(quantity) || 1));
+
+      const transitioned = applyStatusCogsTransition(item, status, {
+        condition,
+        unsalvageable,
+      });
+
       let updated: PalletItem = {
         ...item,
         name: name.trim() || item.name,
         sku: nextSku,
         modelNumber: modelNumber.trim() || undefined,
         description: description.trim(),
-        msrp: Math.max(0, Number(msrp) || 0),
-        resaleValue: Math.max(0, Number(resaleValue) || 0),
-        costBasis: Math.max(0, Number(costBasis) || 0),
-        quantity: Math.max(1, Math.round(Number(quantity) || 1)),
+        msrp: parsedMsrp,
+        resaleValue: parsedResale,
+        costBasis: parsedCost,
+        quantity: parsedQty,
         status,
         soldPrice: parsedSoldPrice,
         dateSold:
@@ -287,8 +313,8 @@ export default function ItemDetailsModal({
               ? new Date(`${dateSold.trim()}T12:00:00.000Z`).toISOString()
               : item.dateSold || nowIso
             : undefined,
-        condition: status === 'Damaged' ? 'Damaged' : condition,
-        unsalvageable: unsalvageable || status === 'Damaged',
+        condition: transitioned.condition,
+        unsalvageable: transitioned.unsalvageable,
         boothNumber: cleanBooth || '',
         fleaMarketNotes: fleaMarketNotes.trim(),
         auditNotes: auditNotes.trim(),
@@ -307,7 +333,33 @@ export default function ItemDetailsModal({
         updated = ensureSoldDate(updated);
       }
 
-      await updateItem(updated);
+      const prevUnsalv = isItemUnsalvageableForCogs(item);
+      const nextUnsalv = isItemUnsalvageableForCogs(updated);
+      const cogsInputsChanged =
+        prevUnsalv !== nextUnsalv ||
+        item.status !== updated.status ||
+        Number(item.msrp || 0) !== parsedMsrp ||
+        Math.max(1, Number(item.quantity) || 1) !== parsedQty ||
+        (!nextUnsalv && parsedCost === 0);
+
+      const palletLandedCost = resolvedPallet ? getPalletLandedCost(resolvedPallet) : 0;
+      const userManuallyEditedCogs =
+        Math.abs(parsedCost - (Number(item.costBasis) || 0)) > 0.005;
+
+      if (resolvedPallet && palletLandedCost > 0 && cogsInputsChanged && !userManuallyEditedCogs) {
+        const nextPalletItems = allItems
+          .filter((i) => i.palletId === resolvedPallet.id)
+          .map((i) => (i.id === updated.id ? updated : i));
+        if (!nextPalletItems.some((i) => i.id === updated.id)) {
+          nextPalletItems.push(updated);
+        }
+        const reweighted = calculateWeightedCosts(nextPalletItems, palletLandedCost, {
+          zeroWeightDamaged: true,
+        });
+        await upsertItems(reweighted);
+      } else {
+        await updateItem(updated);
+      }
       onClose();
     } catch (err) {
       setNotice({
@@ -425,6 +477,26 @@ export default function ItemDetailsModal({
         await deleteItems(toRemove);
       }
       await splitItem(item.id, newRecords);
+      if (resolvedPallet) {
+        const landedCost = getPalletLandedCost(resolvedPallet);
+        if (landedCost > 0) {
+          const removedSet = new Set(toRemove);
+          const replacedMap = new Map(newRecords.map((r) => [r.id, r]));
+          const nextPalletItems = [
+            ...allItems.filter(
+              (i) =>
+                i.palletId === resolvedPallet.id &&
+                !removedSet.has(i.id) &&
+                !replacedMap.has(i.id)
+            ),
+            ...newRecords,
+          ];
+          const reweighted = calculateWeightedCosts(nextPalletItems, landedCost, {
+            zeroWeightDamaged: true,
+          });
+          await upsertItems(reweighted);
+        }
+      }
       onClose();
     } catch (err) {
       setNotice({
@@ -771,7 +843,7 @@ export default function ItemDetailsModal({
               </div>
               <div>
                 <label htmlFor="item-detail-cost" className="block text-xs font-semibold text-slate-300 mb-1">
-                  COGS ($)
+                  COGS / Cost Basis ($)
                 </label>
                 <input
                   id="item-detail-cost"
@@ -784,6 +856,115 @@ export default function ItemDetailsModal({
               </div>
             </div>
 
+            {/* Live Cost Basis vs Current Listed vs New Asking Price Comparison */}
+            {(() => {
+              const savedListed = Number(item.resaleValue) || 0;
+              const liveAsking = Math.max(0, Number(resaleValue) || 0);
+              const liveCost = Math.max(0, Number(costBasis) || 0);
+              const liveDelta = Number((liveAsking - savedListed).toFixed(2));
+              const estProfit = Number((liveAsking - liveCost).toFixed(2));
+              const marginPct = liveAsking > 0 ? Math.round((estProfit / liveAsking) * 100) : 0;
+              const belowCost = liveCost > 0 && liveAsking < liveCost;
+              const stuckZeroActive =
+                status === 'Active' &&
+                (unsalvageable || isUnsalvageableCondition(condition));
+
+              return (
+                <div className="sm:col-span-2 space-y-2">
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono tabular-nums">
+                    <div>
+                      <div className="text-[10px] uppercase text-slate-400">Your Cost Basis</div>
+                      <div className="text-sm font-bold text-cyan-300">${liveCost.toFixed(2)}</div>
+                      <div className="text-[10px] text-slate-500">Weighted MSRP share</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase text-slate-400">Current Listed</div>
+                      <div className="text-sm font-bold text-slate-200">${savedListed.toFixed(2)}</div>
+                      <div className="text-[10px] text-slate-500">Before this edit</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase text-slate-400">Adjusted Ask</div>
+                      <div className="text-sm font-bold text-lime-300 flex items-center gap-1">
+                        <span>${liveAsking.toFixed(2)}</span>
+                        {Math.abs(liveDelta) >= 0.01 && (
+                          <span
+                            className={`text-[10px] px-1 rounded ${
+                              liveDelta < 0
+                                ? 'bg-amber-400/20 text-amber-300'
+                                : 'bg-lime-400/20 text-lime-300'
+                            }`}
+                          >
+                            {liveDelta > 0 ? '+' : ''}
+                            {liveDelta.toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {Math.abs(liveDelta) < 0.01 ? 'Unchanged' : 'Live adjustment'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase text-slate-400">Est. Profit</div>
+                      <div
+                        className={`text-sm font-bold ${
+                          belowCost ? 'text-rose-400' : 'text-emerald-300'
+                        }`}
+                      >
+                        {estProfit >= 0 ? '+' : '-'}${Math.abs(estProfit).toFixed(2)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {belowCost ? 'Below cost basis!' : `${marginPct}% margin`}
+                      </div>
+                    </div>
+                  </div>
+
+                  {stuckZeroActive && (
+                    <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+                      <span>
+                        This Active item is still flagged Unsalvageable/Damaged ($0 COGS).
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnsalvageable(false);
+                          if (isUnsalvageableCondition(condition)) {
+                            setCondition('Repaired / Good');
+                          }
+                          if (resolvedPallet) {
+                            const landed = getPalletLandedCost(resolvedPallet);
+                            if (landed > 0) {
+                              const simulated = allItems
+                                .filter((i) => i.palletId === resolvedPallet.id)
+                                .map((i) =>
+                                  i.id === item.id
+                                    ? {
+                                        ...i,
+                                        status: 'Active' as const,
+                                        condition: 'Repaired / Good',
+                                        unsalvageable: false,
+                                        msrp: Math.max(0, Number(msrp) || 0),
+                                        quantity: Math.max(1, Number(quantity) || 1),
+                                      }
+                                    : i
+                                );
+                              const weighted = calculateWeightedCosts(simulated, landed, {
+                                zeroWeightDamaged: true,
+                              });
+                              const match = weighted.find((w) => w.id === item.id);
+                              if (match) setCostBasis(String(match.costBasis));
+                            }
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+                      >
+                        Restore COGS Eligibility
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div>
               <label htmlFor="item-detail-status" className="block text-xs font-semibold text-slate-300 mb-1">
                 Status
@@ -793,6 +974,7 @@ export default function ItemDetailsModal({
                 value={status}
                 onChange={(e) => {
                   const next = e.target.value as ItemStatus;
+                  const prev = status;
                   setStatus(next);
                   if (next === 'Sold' && !dateSold) {
                     setDateSold(new Date().toISOString().slice(0, 10));
@@ -800,6 +982,37 @@ export default function ItemDetailsModal({
                   if (next === 'Damaged') {
                     setCondition('Damaged');
                     setUnsalvageable(true);
+                    setCostBasis('0');
+                  } else if (prev === 'Damaged' || unsalvageable || isUnsalvageableCondition(condition)) {
+                    const nextCond = isUnsalvageableCondition(condition)
+                      ? 'Repaired / Good'
+                      : condition;
+                    setCondition(nextCond);
+                    setUnsalvageable(false);
+                    if (resolvedPallet) {
+                      const landed = getPalletLandedCost(resolvedPallet);
+                      if (landed > 0) {
+                        const simulated = allItems
+                          .filter((i) => i.palletId === resolvedPallet.id)
+                          .map((i) =>
+                            i.id === item.id
+                              ? {
+                                  ...i,
+                                  status: next,
+                                  condition: nextCond,
+                                  unsalvageable: false,
+                                  msrp: Math.max(0, Number(msrp) || 0),
+                                  quantity: Math.max(1, Number(quantity) || 1),
+                                }
+                              : i
+                          );
+                        const weighted = calculateWeightedCosts(simulated, landed, {
+                          zeroWeightDamaged: true,
+                        });
+                        const match = weighted.find((w) => w.id === item.id);
+                        if (match) setCostBasis(String(match.costBasis));
+                      }
+                    }
                   }
                 }}
                 className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white focus:border-cyan-400 outline-none"
