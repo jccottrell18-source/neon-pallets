@@ -5,9 +5,11 @@ import {
   DRIVE_FULL_SCOPE,
   DriveApiError,
   buildDriveBackupPayload,
+  decideSmartSyncAction,
   downloadDriveFileText,
   ensureDriveSubfolder,
   isDriveTokenExpired,
+  isLikelyNeonPalletsBackupFile,
   listDriveFolderFiles,
   pullLatestBackupFromDrive,
   pushBackupToDrive,
@@ -328,5 +330,117 @@ describe('googleDriveService', () => {
       { fetchImpl: fetchMock as unknown as typeof fetch }
     );
     expect(sheetCsv).toContain('Date,Type,Description');
+  });
+
+  it('ignores repo config JSON files like package-lock.json when locating Drive backups', () => {
+    expect(
+      isLikelyNeonPalletsBackupFile({
+        id: '1',
+        name: 'package-lock.json',
+        mimeType: 'application/json',
+      })
+    ).toBe(false);
+    expect(
+      isLikelyNeonPalletsBackupFile({
+        id: '2',
+        name: 'package.json',
+        mimeType: 'application/json',
+      })
+    ).toBe(false);
+    expect(
+      isLikelyNeonPalletsBackupFile({
+        id: '3',
+        name: 'tsconfig.json',
+        mimeType: 'application/json',
+      })
+    ).toBe(false);
+    expect(
+      isLikelyNeonPalletsBackupFile({
+        id: '4',
+        name: 'neon_pallets_backup_2026-12-13T12-00_551active_80sold.json',
+        mimeType: 'application/json',
+      })
+    ).toBe(true);
+    expect(
+      isLikelyNeonPalletsBackupFile({
+        id: '5',
+        name: 'wholesale_inventory_backup_2026-12-09T01-52_551active_80sold.json',
+        mimeType: 'application/json',
+      })
+    ).toBe(true);
+  });
+
+  it('decideSmartSyncAction pushes, pulls, reports up_to_date, and flags conflicts without silent overwrites', () => {
+    const remoteFile = {
+      id: 'bkp-2',
+      name: 'neon_pallets_backup_2026-12-13T12-00.json',
+      mimeType: 'application/json',
+      modifiedTime: '2026-12-13T12:00:00Z',
+    };
+
+    // 1. Empty fresh phone pulls cleanly from Drive
+    expect(
+      decideSmartSyncAction({
+        hasLocalData: false,
+        remoteLatest: remoteFile,
+      }).action
+    ).toBe('pull');
+
+    // 2. Local data with no Drive backup yet pushes cleanly
+    expect(
+      decideSmartSyncAction({
+        hasLocalData: true,
+        lastLocalModifiedAt: '2026-12-13T11:00:00Z',
+        remoteLatest: null,
+      }).action
+    ).toBe('push');
+
+    // 3. Local edited after last sync while Drive stayed on last synced file -> push
+    expect(
+      decideSmartSyncAction({
+        hasLocalData: true,
+        lastLocalModifiedAt: '2026-12-13T12:15:00Z',
+        lastDriveSyncAt: '2026-12-13T12:00:05Z',
+        lastSyncedRemoteModifiedAt: '2026-12-13T12:00:00Z',
+        lastSyncedRemoteFileId: 'bkp-2',
+        remoteLatest: remoteFile,
+      }).action
+    ).toBe('push');
+
+    // 4. Other device pushed newer backup while this device has no unsynced edits -> pull
+    expect(
+      decideSmartSyncAction({
+        hasLocalData: true,
+        lastLocalModifiedAt: '2026-12-13T11:00:00Z',
+        lastDriveSyncAt: '2026-12-13T11:30:00Z',
+        lastSyncedRemoteModifiedAt: '2026-12-13T11:29:00Z',
+        lastSyncedRemoteFileId: 'bkp-1',
+        remoteLatest: remoteFile,
+      }).action
+    ).toBe('pull');
+
+    // 5. Neither side changed since last sync -> up_to_date
+    expect(
+      decideSmartSyncAction({
+        hasLocalData: true,
+        lastLocalModifiedAt: '2026-12-13T11:55:00Z',
+        lastDriveSyncAt: '2026-12-13T12:00:05Z',
+        lastSyncedRemoteModifiedAt: '2026-12-13T12:00:00Z',
+        lastSyncedRemoteFileId: 'bkp-2',
+        remoteLatest: remoteFile,
+      }).action
+    ).toBe('up_to_date');
+
+    // 6. BOTH devices edited separately since last sync -> conflict (zero silent overwrites!)
+    expect(
+      decideSmartSyncAction({
+        hasLocalData: true,
+        lastLocalModifiedAt: '2026-12-13T12:10:00Z',
+        lastDriveSyncAt: '2026-12-13T11:30:00Z',
+        lastSyncedRemoteModifiedAt: '2026-12-13T11:29:00Z',
+        lastSyncedRemoteFileId: 'bkp-1',
+        remoteLatest: remoteFile,
+      }).action
+    ).toBe('conflict');
   });
 });

@@ -268,6 +268,10 @@ export interface AppSettings {
   taxReservePct: number; // default: 28
   lastBackupExportAt?: string;
   lastDriveSyncAt?: string;
+  lastLocalModifiedAt?: string;
+  lastSyncedRemoteModifiedAt?: string;
+  lastSyncedRemoteFileId?: string;
+  googleDriveFullScope?: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {

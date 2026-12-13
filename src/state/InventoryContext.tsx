@@ -45,6 +45,7 @@ import {
   type StoreLocation,
 } from '../types';
 import { recordReconciledRowFingerprints } from '../utils/salesMatcher';
+import type { DriveTokenResult } from '../services/googleDriveService';
 import {
   getMergedStoreLocations,
   normalizeBoothNumber,
@@ -63,6 +64,9 @@ export interface InventoryContextValue {
   settings: AppSettings;
   salesAliases: Record<string, string>;
   reconciledFingerprints: Record<string, number>;
+  driveToken: DriveTokenResult | null;
+  setDriveToken: (token: DriveTokenResult | null) => void;
+  hasUnsyncedLocalChanges: boolean;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   upsertStore: (entry: Partial<StoreLocation> & { boothNumber: string }) => Promise<StoreLocation[]>;
   removeStore: (boothNumber: string) => Promise<StoreLocation[]>;
@@ -88,7 +92,10 @@ export interface InventoryContextValue {
   }) => Promise<void>;
   addMileageLog: (entry: MileageLogEntry) => Promise<void>;
   deleteMileageLog: (id: string) => Promise<void>;
-  importBackupPayload: (payload: BackupPayload) => Promise<{ summary: BackupSummary }>;
+  importBackupPayload: (
+    payload: BackupPayload,
+    options?: { markLocalModified?: boolean }
+  ) => Promise<{ summary: BackupSummary }>;
   exportBackupPayload: () => BackupPayload;
   createSnapshot: (label: string, manual?: boolean) => Promise<SafetySnapshotMeta>;
   restoreSnapshot: (snapshotId: string) => Promise<boolean>;
@@ -123,6 +130,7 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<AppSettings>({ ...DEFAULT_APP_SETTINGS });
   const [salesAliases, setSalesAliases] = useState<Record<string, string>>({});
   const [reconciledFingerprints, setReconciledFingerprints] = useState<Record<string, number>>({});
+  const [driveToken, setDriveToken] = useState<DriveTokenResult | null>(null);
 
   // Keep synchronous ref of latest state for snapshot checkpoints & export
   const stateRef = useRef({
@@ -206,11 +214,27 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
     setSettings(next);
   }, []);
 
+  const markLocalModified = useCallback(async () => {
+    const nowIso = new Date().toISOString();
+    const next = await saveAppSettings({ lastLocalModifiedAt: nowIso });
+    setSettings(next);
+  }, []);
+
+  const hasUnsyncedLocalChanges = useMemo(() => {
+    const hasData = pallets.length > 0 || items.length > 0;
+    if (!hasData) return false;
+    const localMs = settings.lastLocalModifiedAt ? Date.parse(settings.lastLocalModifiedAt) : 0;
+    const syncMs = settings.lastDriveSyncAt ? Date.parse(settings.lastDriveSyncAt) : 0;
+    if (!syncMs) return true;
+    return Number.isFinite(localMs) && localMs > syncMs + 2_000;
+  }, [pallets.length, items.length, settings.lastLocalModifiedAt, settings.lastDriveSyncAt]);
+
   const upsertStore = useCallback(
     async (entry: Partial<StoreLocation> & { boothNumber: string }) => {
       const updated = upsertStoreLocation(entry, stateRef.current.savedStores);
       setSavedStores(updated);
       await putManyInStore(STORE_NAMES.stores, updated);
+      await markLocalModified();
       return getMergedStoreLocations(
         updated,
         stateRef.current.pallets,
@@ -218,41 +242,53 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
         stateRef.current.salesLedger
       );
     },
-    []
+    [markLocalModified]
   );
 
-  const removeStore = useCallback(async (boothNumber: string) => {
-    const norm = normalizeBoothNumber(boothNumber);
-    const updated = removeStoreLocation(boothNumber, stateRef.current.savedStores);
-    setSavedStores(updated);
-    if (norm) {
-      await deleteManyFromStore(STORE_NAMES.stores, [norm, norm.toUpperCase()]);
-    }
-    return getMergedStoreLocations(
-      updated,
-      stateRef.current.pallets,
-      stateRef.current.items,
-      stateRef.current.salesLedger
-    );
-  }, []);
+  const removeStore = useCallback(
+    async (boothNumber: string) => {
+      const norm = normalizeBoothNumber(boothNumber);
+      const updated = removeStoreLocation(boothNumber, stateRef.current.savedStores);
+      setSavedStores(updated);
+      if (norm) {
+        await deleteManyFromStore(STORE_NAMES.stores, [norm, norm.toUpperCase()]);
+      }
+      await markLocalModified();
+      return getMergedStoreLocations(
+        updated,
+        stateRef.current.pallets,
+        stateRef.current.items,
+        stateRef.current.salesLedger
+      );
+    },
+    [markLocalModified]
+  );
 
-  const addPallet = useCallback(async (pallet: Pallet) => {
-    const { items: _nested, ...cleanPallet } = pallet;
-    await putOneInStore(STORE_NAMES.pallets, cleanPallet);
-    setPallets((prev) => {
-      const exists = prev.some((p) => p.id === cleanPallet.id);
-      return exists ? prev.map((p) => (p.id === cleanPallet.id ? cleanPallet : p)) : [cleanPallet, ...prev];
-    });
-  }, []);
+  const addPallet = useCallback(
+    async (pallet: Pallet) => {
+      const { items: _nested, ...cleanPallet } = pallet;
+      await putOneInStore(STORE_NAMES.pallets, cleanPallet);
+      setPallets((prev) => {
+        const exists = prev.some((p) => p.id === cleanPallet.id);
+        return exists ? prev.map((p) => (p.id === cleanPallet.id ? cleanPallet : p)) : [cleanPallet, ...prev];
+      });
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
-  const updatePallet = useCallback(async (pallet: Pallet) => {
-    const { items: _nested, ...cleanPallet } = pallet;
-    await putOneInStore(STORE_NAMES.pallets, cleanPallet);
-    setPallets((prev) => {
-      const exists = prev.some((p) => p.id === cleanPallet.id);
-      return exists ? prev.map((p) => (p.id === cleanPallet.id ? cleanPallet : p)) : [cleanPallet, ...prev];
-    });
-  }, []);
+  const updatePallet = useCallback(
+    async (pallet: Pallet) => {
+      const { items: _nested, ...cleanPallet } = pallet;
+      await putOneInStore(STORE_NAMES.pallets, cleanPallet);
+      setPallets((prev) => {
+        const exists = prev.some((p) => p.id === cleanPallet.id);
+        return exists ? prev.map((p) => (p.id === cleanPallet.id ? cleanPallet : p)) : [cleanPallet, ...prev];
+      });
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
   const deletePallets = useCallback(
     async (palletIds: string[]) => {
@@ -270,34 +306,43 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
 
       setPallets((prev) => prev.filter((p) => !idSet.has(p.id)));
       setItems((prev) => prev.filter((it) => !idSet.has(it.palletId)));
+      await markLocalModified();
     },
-    [createAutoCheckpointIfNonEmpty]
+    [createAutoCheckpointIfNonEmpty, markLocalModified]
   );
 
-  const upsertItems = useCallback(async (incoming: PalletItem[]) => {
-    if (!incoming.length) return;
-    const normalized = incoming.map(enforceItemLifecycle);
-    await putManyInStore(STORE_NAMES.items, normalized);
-    setItems((prev) => {
-      const map = new Map(prev.map((it) => [it.id, it]));
-      for (const it of normalized) {
-        map.set(it.id, it);
-      }
-      return Array.from(map.values());
-    });
-  }, []);
+  const upsertItems = useCallback(
+    async (incoming: PalletItem[]) => {
+      if (!incoming.length) return;
+      const normalized = incoming.map(enforceItemLifecycle);
+      await putManyInStore(STORE_NAMES.items, normalized);
+      setItems((prev) => {
+        const map = new Map(prev.map((it) => [it.id, it]));
+        for (const it of normalized) {
+          map.set(it.id, it);
+        }
+        return Array.from(map.values());
+      });
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
-  const updateItem = useCallback(async (item: PalletItem) => {
-    const normalized = enforceItemLifecycle(item);
-    await putOneInStore(STORE_NAMES.items, normalized);
-    setItems((prev) => {
-      const idx = prev.findIndex((it) => it.id === normalized.id);
-      if (idx === -1) return [normalized, ...prev];
-      const next = [...prev];
-      next[idx] = normalized;
-      return next;
-    });
-  }, []);
+  const updateItem = useCallback(
+    async (item: PalletItem) => {
+      const normalized = enforceItemLifecycle(item);
+      await putOneInStore(STORE_NAMES.items, normalized);
+      setItems((prev) => {
+        const idx = prev.findIndex((it) => it.id === normalized.id);
+        if (idx === -1) return [normalized, ...prev];
+        const next = [...prev];
+        next[idx] = normalized;
+        return next;
+      });
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
   const deleteItems = useCallback(
     async (itemIds: string[]) => {
@@ -306,8 +351,9 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
       const idSet = new Set(itemIds);
       await deleteManyFromStore(STORE_NAMES.items, itemIds);
       setItems((prev) => prev.filter((it) => !idSet.has(it.id)));
+      await markLocalModified();
     },
-    [createAutoCheckpointIfNonEmpty]
+    [createAutoCheckpointIfNonEmpty, markLocalModified]
   );
 
   const splitItem = useCallback(
@@ -324,8 +370,9 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
         const filtered = prev.filter((it) => it.id !== originalItemId && !keepIds.has(it.id));
         return [...normalized, ...filtered];
       });
+      await markLocalModified();
     },
-    []
+    [markLocalModified]
   );
 
   const addAuditLog = useCallback(
@@ -351,39 +398,56 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
           return Array.from(map.values());
         });
       }
+      await markLocalModified();
     },
-    [createAutoCheckpointIfNonEmpty]
+    [createAutoCheckpointIfNonEmpty, markLocalModified]
   );
 
-  const updateAuditLog = useCallback(async (log: AuditLog) => {
-    await putOneInStore(STORE_NAMES.auditLogs, log);
-    setAuditLogs((prev) =>
-      prev.map((l) => (l.id === log.id ? log : l)).sort((a, b) =>
-        String(b.date || '').localeCompare(String(a.date || ''))
-      )
-    );
-  }, []);
+  const updateAuditLog = useCallback(
+    async (log: AuditLog) => {
+      await putOneInStore(STORE_NAMES.auditLogs, log);
+      setAuditLogs((prev) =>
+        prev.map((l) => (l.id === log.id ? log : l)).sort((a, b) =>
+          String(b.date || '').localeCompare(String(a.date || ''))
+        )
+      );
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
-  const deleteAuditLogs = useCallback(async (logIds: string[]) => {
-    if (!logIds.length) return;
-    const idSet = new Set(logIds);
-    await deleteManyFromStore(STORE_NAMES.auditLogs, logIds);
-    setAuditLogs((prev) => prev.filter((l) => !idSet.has(l.id)));
-  }, []);
+  const deleteAuditLogs = useCallback(
+    async (logIds: string[]) => {
+      if (!logIds.length) return;
+      const idSet = new Set(logIds);
+      await deleteManyFromStore(STORE_NAMES.auditLogs, logIds);
+      setAuditLogs((prev) => prev.filter((l) => !idSet.has(l.id)));
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
-  const addSalesExpenseEntry = useCallback(async (entry: SalesExpenseEntry) => {
-    await putOneInStore(STORE_NAMES.salesLedger, entry);
-    setSalesLedger((prev) =>
-      [entry, ...prev.filter((e) => e.id !== entry.id)].sort((a, b) =>
-        String(b.dateReconciled || '').localeCompare(String(a.dateReconciled || ''))
-      )
-    );
-  }, []);
+  const addSalesExpenseEntry = useCallback(
+    async (entry: SalesExpenseEntry) => {
+      await putOneInStore(STORE_NAMES.salesLedger, entry);
+      setSalesLedger((prev) =>
+        [entry, ...prev.filter((e) => e.id !== entry.id)].sort((a, b) =>
+          String(b.dateReconciled || '').localeCompare(String(a.dateReconciled || ''))
+        )
+      );
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
-  const deleteSalesExpenseEntry = useCallback(async (id: string) => {
-    await deleteManyFromStore(STORE_NAMES.salesLedger, [id]);
-    setSalesLedger((prev) => prev.filter((e) => e.id !== id));
-  }, []);
+  const deleteSalesExpenseEntry = useCallback(
+    async (id: string) => {
+      await deleteManyFromStore(STORE_NAMES.salesLedger, [id]);
+      setSalesLedger((prev) => prev.filter((e) => e.id !== id));
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
   const commitSalesReconciliation = useCallback(
     async (params: {
@@ -448,26 +512,38 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
         await setKvValue(KV_KEYS.reconciledFingerprints, updatedFp);
         setReconciledFingerprints(updatedFp);
       }
+      await markLocalModified();
     },
-    [createAutoCheckpointIfNonEmpty]
+    [createAutoCheckpointIfNonEmpty, markLocalModified]
   );
 
-  const addMileageLog = useCallback(async (entry: MileageLogEntry) => {
-    await putOneInStore(STORE_NAMES.mileageLogs, entry);
-    setMileageLogs((prev) =>
-      [entry, ...prev.filter((m) => m.id !== entry.id)].sort((a, b) =>
-        String(b.date || '').localeCompare(String(a.date || ''))
-      )
-    );
-  }, []);
+  const addMileageLog = useCallback(
+    async (entry: MileageLogEntry) => {
+      await putOneInStore(STORE_NAMES.mileageLogs, entry);
+      setMileageLogs((prev) =>
+        [entry, ...prev.filter((m) => m.id !== entry.id)].sort((a, b) =>
+          String(b.date || '').localeCompare(String(a.date || ''))
+        )
+      );
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
-  const deleteMileageLog = useCallback(async (id: string) => {
-    await deleteManyFromStore(STORE_NAMES.mileageLogs, [id]);
-    setMileageLogs((prev) => prev.filter((m) => m.id !== id));
-  }, []);
+  const deleteMileageLog = useCallback(
+    async (id: string) => {
+      await deleteManyFromStore(STORE_NAMES.mileageLogs, [id]);
+      setMileageLogs((prev) => prev.filter((m) => m.id !== id));
+      await markLocalModified();
+    },
+    [markLocalModified]
+  );
 
   const importBackupPayload = useCallback(
-    async (payload: BackupPayload): Promise<{ summary: BackupSummary }> => {
+    async (
+      payload: BackupPayload,
+      options?: { markLocalModified?: boolean }
+    ): Promise<{ summary: BackupSummary }> => {
       await createAutoCheckpointIfNonEmpty('Before backup JSON import');
       const { payload: parsed, summary } = await importBackupIntoDb(payload);
 
@@ -492,9 +568,12 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
       if (parsed.salesAliases && !Array.isArray(parsed.salesAliases)) {
         setSalesAliases(parsed.salesAliases);
       }
+      if (options?.markLocalModified !== false) {
+        await markLocalModified();
+      }
       return { summary };
     },
-    [createAutoCheckpointIfNonEmpty]
+    [createAutoCheckpointIfNonEmpty, markLocalModified]
   );
 
   const exportBackupPayload = useCallback((): BackupPayload => {
@@ -548,8 +627,9 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
     if (res.restored.stores) {
       setSavedStores(res.restored.stores);
     }
+    await markLocalModified();
     return true;
-  }, []);
+  }, [markLocalModified]);
 
   const listSnapshots = useCallback(async (): Promise<SafetySnapshotMeta[]> => {
     return listSafetySnapshots();
@@ -588,6 +668,9 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
       settings,
       salesAliases,
       reconciledFingerprints,
+      driveToken,
+      setDriveToken,
+      hasUnsyncedLocalChanges,
       updateSettings,
       upsertStore,
       removeStore,
@@ -624,6 +707,9 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
       settings,
       salesAliases,
       reconciledFingerprints,
+      driveToken,
+      setDriveToken,
+      hasUnsyncedLocalChanges,
       updateSettings,
       upsertStore,
       removeStore,

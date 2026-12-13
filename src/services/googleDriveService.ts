@@ -433,7 +433,7 @@ async function uploadMultipartFileToDriveFolder(
   fileName: string,
   mimeType: string,
   opts?: DriveRequestOptions
-): Promise<{ id: string; name: string; webViewLink: string }> {
+): Promise<{ id: string; name: string; webViewLink: string; modifiedTime: string }> {
   const fetchFn = getFetch(opts);
   const safeFolderId = assertValidDriveId(targetFolderId, 'folder ID');
   const resolvedMime = mimeType || file.type || 'application/octet-stream';
@@ -462,7 +462,7 @@ async function uploadMultipartFileToDriveFolder(
   });
 
   const res = await fetchFn(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink&supportsAllDrives=true',
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink,modifiedTime&supportsAllDrives=true',
     {
       method: 'POST',
       headers: {
@@ -472,9 +472,12 @@ async function uploadMultipartFileToDriveFolder(
     }
   );
 
-  const data = await parseDriveResponseJson<{ id?: string; name?: string; webViewLink?: string }>(
-    res
-  );
+  const data = await parseDriveResponseJson<{
+    id?: string;
+    name?: string;
+    webViewLink?: string;
+    modifiedTime?: string;
+  }>(res);
   if (!data?.id) {
     throw new DriveApiError({
       message: 'Google Drive did not return a file ID after upload.',
@@ -486,6 +489,7 @@ async function uploadMultipartFileToDriveFolder(
   return {
     id,
     name: String(data.name || fileName),
+    modifiedTime: data.modifiedTime ? String(data.modifiedTime) : new Date().toISOString(),
     webViewLink: data.webViewLink
       ? String(data.webViewLink)
       : `https://drive.google.com/file/d/${id}/view`,
@@ -554,6 +558,7 @@ export async function uploadFileToDriveSubfolder(
   id: string;
   name: string;
   webViewLink: string;
+  modifiedTime: string;
   fallbackUsed?: boolean;
   usedFolderId?: string;
   guidance?: string;
@@ -615,6 +620,7 @@ export async function pushBackupToDrive(
 ): Promise<{
   fileId: string;
   fileName: string;
+  modifiedTime: string;
   webViewLink?: string;
   fallbackUsed?: boolean;
   usedFolderId?: string;
@@ -651,6 +657,7 @@ export async function pushBackupToDrive(
   return {
     fileId: uploaded.id,
     fileName: uploaded.name,
+    modifiedTime: uploaded.modifiedTime,
     webViewLink: uploaded.webViewLink,
     fallbackUsed: uploaded.fallbackUsed,
     usedFolderId: uploaded.usedFolderId,
@@ -778,11 +785,27 @@ export async function downloadDriveFileText(
   return await res.text();
 }
 
-export async function pullLatestBackupFromDrive(
+const NON_BACKUP_JSON_NAME_RE =
+  /^(package(-lock)?|tsconfig(\.[^.]+)?|jsconfig|manifest|vercel|firebase|components|eslint[^.]*|prettier[^.]*|renovate|biome)\.(json|webmanifest)$/i;
+
+/**
+ * Filters out repo/tooling config JSON files (like package-lock.json or tsconfig.json)
+ * that may sit in a Drive-synced workspace root so Drive sync only considers actual backups.
+ */
+export function isLikelyNeonPalletsBackupFile(file: DriveFileEntry): boolean {
+  if (!file || file.mimeType === FOLDER_MIME) return false;
+  const name = String(file.name || '').trim();
+  const isJson = file.mimeType === 'application/json' || name.toLowerCase().endsWith('.json');
+  if (!isJson) return false;
+  if (NON_BACKUP_JSON_NAME_RE.test(name)) return false;
+  return true;
+}
+
+export async function findLatestDriveBackupEntry(
   accessToken: string,
   folderId: string,
   opts?: DriveRequestOptions
-): Promise<BackupPayload | null> {
+): Promise<DriveFileEntry | null> {
   const targetRoot = (folderId || '').trim() || DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID;
   const topFiles = await listDriveFolderFiles(accessToken, targetRoot, opts);
 
@@ -793,19 +816,11 @@ export async function pullLatestBackupFromDrive(
   let candidates: DriveFileEntry[] = [];
   if (backupsFolder) {
     const subFiles = await listDriveFolderFiles(accessToken, backupsFolder.id, opts);
-    candidates = subFiles.filter(
-      (f) =>
-        f.mimeType !== FOLDER_MIME &&
-        (f.mimeType === 'application/json' || f.name.toLowerCase().endsWith('.json'))
-    );
+    candidates = subFiles.filter(isLikelyNeonPalletsBackupFile);
   }
 
   if (candidates.length === 0) {
-    candidates = topFiles.filter(
-      (f) =>
-        f.mimeType !== FOLDER_MIME &&
-        (f.mimeType === 'application/json' || f.name.toLowerCase().endsWith('.json'))
-    );
+    candidates = topFiles.filter(isLikelyNeonPalletsBackupFile);
   }
 
   if (candidates.length === 0) {
@@ -813,19 +828,26 @@ export async function pullLatestBackupFromDrive(
   }
 
   candidates.sort((a, b) => (b.modifiedTime || '').localeCompare(a.modifiedTime || ''));
-  const latest = candidates[0];
-  const rawText = await downloadDriveFileText(accessToken, latest.id, latest.mimeType, opts);
+  return candidates[0];
+}
+
+export async function downloadDriveBackupPayload(
+  accessToken: string,
+  entry: DriveFileEntry,
+  opts?: DriveRequestOptions
+): Promise<BackupPayload> {
+  const rawText = await downloadDriveFileText(accessToken, entry.id, entry.mimeType, opts);
   const parsed = JSON.parse(rawText) as Partial<BackupPayload>;
   if (!parsed || !Array.isArray(parsed.pallets) || !Array.isArray(parsed.items)) {
     throw new DriveApiError({
-      message: `Drive file "${latest.name}" is not a valid Neon Pallets backup JSON.`,
+      message: `Drive file "${entry.name}" is not a valid Neon Pallets backup JSON.`,
       code: 'API_ERROR',
     });
   }
 
   return {
     version: parsed.version || '1.2',
-    exportDate: parsed.exportDate || latest.modifiedTime || new Date().toISOString(),
+    exportDate: parsed.exportDate || entry.modifiedTime || new Date().toISOString(),
     summary: parsed.summary,
     pallets: parsed.pallets,
     items: parsed.items,
@@ -834,5 +856,139 @@ export async function pullLatestBackupFromDrive(
     mileageLogs: Array.isArray(parsed.mileageLogs) ? parsed.mileageLogs : [],
     salesAliases: parsed.salesAliases,
     stores: Array.isArray(parsed.stores) ? parsed.stores : [],
+  };
+}
+
+export async function pullLatestBackupFromDrive(
+  accessToken: string,
+  folderId: string,
+  opts?: DriveRequestOptions
+): Promise<BackupPayload | null> {
+  const latest = await findLatestDriveBackupEntry(accessToken, folderId, opts);
+  if (!latest) return null;
+  return downloadDriveBackupPayload(accessToken, latest, opts);
+}
+
+export type SmartSyncAction = 'push' | 'pull' | 'up_to_date' | 'conflict';
+
+export interface SmartSyncDecisionInput {
+  hasLocalData: boolean;
+  lastLocalModifiedAt?: string | null;
+  lastDriveSyncAt?: string | null;
+  lastSyncedRemoteModifiedAt?: string | null;
+  lastSyncedRemoteFileId?: string | null;
+  remoteLatest: DriveFileEntry | null;
+  skewMs?: number;
+}
+
+export interface SmartSyncDecision {
+  action: SmartSyncAction;
+  reason: string;
+  localHasUnsyncedChanges: boolean;
+  remoteHasNewerBackup: boolean;
+}
+
+function parseIsoMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * Pure conflict-safe Smart Sync decision engine.
+ * - Never silently overwrites when BOTH local and Drive changed since last sync -> returns `'conflict'`.
+ * - Empty device with a Drive backup -> `'pull'`.
+ * - Unsynced local edits with unchanged Drive -> `'push'`.
+ * - Newer Drive backup with no unsynced local edits -> `'pull'`.
+ * - Neither changed -> `'up_to_date'`.
+ */
+export function decideSmartSyncAction(input: SmartSyncDecisionInput): SmartSyncDecision {
+  const skewMs = Math.max(0, input.skewMs ?? 2_000);
+  const localModMs = parseIsoMs(input.lastLocalModifiedAt);
+  const lastSyncMs = parseIsoMs(input.lastDriveSyncAt);
+  const lastSyncedRemoteMs = parseIsoMs(input.lastSyncedRemoteModifiedAt);
+
+  if (!input.remoteLatest) {
+    if (input.hasLocalData) {
+      return {
+        action: 'push',
+        reason: 'No backup exists in Google Drive yet — uploading this device.',
+        localHasUnsyncedChanges: true,
+        remoteHasNewerBackup: false,
+      };
+    }
+    return {
+      action: 'up_to_date',
+      reason: 'Local storage and Google Drive are both empty.',
+      localHasUnsyncedChanges: false,
+      remoteHasNewerBackup: false,
+    };
+  }
+
+  // Empty local device (e.g. fresh phone setup) always pulls from Drive safely
+  if (!input.hasLocalData) {
+    return {
+      action: 'pull',
+      reason: `This device has no local data — pulling "${input.remoteLatest.name}" from Drive.`,
+      localHasUnsyncedChanges: false,
+      remoteHasNewerBackup: true,
+    };
+  }
+
+  const localHasUnsyncedChanges =
+    localModMs > 0
+      ? lastSyncMs === 0 || localModMs > lastSyncMs + skewMs
+      : lastSyncMs === 0;
+
+  const remoteModMs = parseIsoMs(input.remoteLatest.modifiedTime);
+  const sameFileAsLastSync = Boolean(
+    input.lastSyncedRemoteFileId && input.remoteLatest.id === input.lastSyncedRemoteFileId
+  );
+
+  let remoteHasNewerBackup = false;
+  if (sameFileAsLastSync) {
+    remoteHasNewerBackup =
+      lastSyncedRemoteMs > 0 && remoteModMs > lastSyncedRemoteMs + skewMs;
+  } else if (lastSyncedRemoteMs === 0 && lastSyncMs === 0) {
+    // Device has local data AND never synced with Drive yet, while Drive already has a backup
+    remoteHasNewerBackup = true;
+  } else {
+    const baselineMs = Math.max(lastSyncedRemoteMs, lastSyncMs);
+    remoteHasNewerBackup = remoteModMs > baselineMs + skewMs;
+  }
+
+  if (localHasUnsyncedChanges && remoteHasNewerBackup) {
+    return {
+      action: 'conflict',
+      reason:
+        'Both this device and Google Drive have changes since your last sync. Choose which copy to keep (a safety snapshot is always saved first).',
+      localHasUnsyncedChanges: true,
+      remoteHasNewerBackup: true,
+    };
+  }
+
+  if (localHasUnsyncedChanges) {
+    return {
+      action: 'push',
+      reason: 'This device has newer local changes — pushing backup to Google Drive.',
+      localHasUnsyncedChanges: true,
+      remoteHasNewerBackup: false,
+    };
+  }
+
+  if (remoteHasNewerBackup) {
+    return {
+      action: 'pull',
+      reason: `Google Drive has a newer backup ("${input.remoteLatest.name}") — pulling down.`,
+      localHasUnsyncedChanges: false,
+      remoteHasNewerBackup: true,
+    };
+  }
+
+  return {
+    action: 'up_to_date',
+    reason: 'This device is already up to date with Google Drive.',
+    localHasUnsyncedChanges: false,
+    remoteHasNewerBackup: false,
   };
 }

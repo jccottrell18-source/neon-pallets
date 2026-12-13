@@ -29,14 +29,14 @@ import {
 import {
   buildDriveBackupPayload,
   DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID,
+  downloadDriveBackupPayload,
   DriveApiError,
+  findLatestDriveBackupEntry,
   isDriveTokenExpired,
   listDriveFolderFiles,
-  pullLatestBackupFromDrive,
   pushBackupToDrive,
   requestDriveAccessToken,
   type DriveFileEntry,
-  type DriveTokenResult,
 } from '../../services/googleDriveService';
 import { setSavedHomeAddress } from '../../utils/mileageCalculator';
 import { formatBoothOptionLabel } from '../../utils/storeDirectory';
@@ -57,6 +57,8 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
     stores,
     settings,
     salesAliases,
+    driveToken,
+    setDriveToken,
     updateSettings,
     importBackupPayload,
     exportBackupPayload,
@@ -93,8 +95,9 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
   const [driveFolderId, setDriveFolderId] = useState<string>(
     settings.driveFolderId || DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID
   );
-  const [fullDriveScope, setFullDriveScope] = useState<boolean>(false);
-  const [driveToken, setDriveToken] = useState<DriveTokenResult | null>(null);
+  const [fullDriveScope, setFullDriveScope] = useState<boolean>(
+    settings.googleDriveFullScope ?? true
+  );
   const [driveFiles, setDriveFiles] = useState<DriveFileEntry[]>([]);
   const [isDriveBusy, setIsDriveBusy] = useState<boolean>(false);
   const [driveGuidance, setDriveGuidance] = useState<string>('');
@@ -157,6 +160,7 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
       taxReservePct,
       googleClientId: googleClientId.trim(),
       driveFolderId: driveFolderId.trim() || DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID,
+      googleDriveFullScope: fullDriveScope,
     });
     setNotice({ tone: 'ok', text: 'Settings saved locally in IndexedDB.' });
   };
@@ -180,6 +184,7 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
       await updateSettings({
         googleClientId: googleClientId.trim(),
         driveFolderId: driveFolderId.trim() || DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID,
+        googleDriveFullScope: fullDriveScope,
       });
       const tok = await requestDriveAccessToken(googleClientId.trim(), {
         fullDriveScope,
@@ -219,7 +224,12 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
         stores,
       });
       const res = await pushBackupToDrive(token, targetFolder, payload);
-      await updateSettings({ lastDriveSyncAt: new Date().toISOString() });
+      await updateSettings({
+        lastDriveSyncAt: new Date().toISOString(),
+        lastSyncedRemoteModifiedAt: res.modifiedTime,
+        lastSyncedRemoteFileId: res.fileId,
+        googleDriveFullScope: fullDriveScope,
+      });
       if (res.guidance) setDriveGuidance(res.guidance);
       setNotice({
         tone: 'ok',
@@ -248,15 +258,21 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
     try {
       const token = await ensureValidDriveToken();
       const targetFolder = driveFolderId.trim() || DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID;
-      const pulled = await pullLatestBackupFromDrive(token, targetFolder);
-      if (!pulled) {
+      const latestEntry = await findLatestDriveBackupEntry(token, targetFolder);
+      if (!latestEntry) {
         setNotice({ tone: 'warn', text: 'No backup JSON file found in that Drive folder.' });
         return;
       }
+      const pulled = await downloadDriveBackupPayload(token, latestEntry);
       await createSnapshot('Before Drive Backup Pull', false);
-      const { summary } = await importBackupPayload(pulled);
+      const { summary } = await importBackupPayload(pulled, { markLocalModified: false });
       setImportedSummary(summary);
-      await updateSettings({ lastDriveSyncAt: new Date().toISOString() });
+      await updateSettings({
+        lastDriveSyncAt: new Date().toISOString(),
+        lastSyncedRemoteModifiedAt: latestEntry.modifiedTime || new Date().toISOString(),
+        lastSyncedRemoteFileId: latestEntry.id,
+        googleDriveFullScope: fullDriveScope,
+      });
       await refreshSnapshots();
       setNotice({
         tone: 'ok',
@@ -651,7 +667,11 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
                   <input
                     type="checkbox"
                     checked={fullDriveScope}
-                    onChange={(e) => setFullDriveScope(e.target.checked)}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setFullDriveScope(next);
+                      void updateSettings({ googleDriveFullScope: next });
+                    }}
                     className="accent-cyan-400"
                   />
                   <span>

@@ -1,12 +1,25 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { CloudDownload, CloudUpload, Loader2 } from 'lucide-react';
 import BoothsTransferModal from './components/booths/BoothsTransferModal';
 import DashboardView from './components/dashboard/DashboardView';
 import IntakeView from './components/intake/IntakeView';
 import AppShell, { type AppPrimaryView } from './components/layout/AppShell';
+import NeonDialog from './components/layout/NeonDialog';
 import LookupView from './components/lookup/LookupView';
 import ItemDetailsModal from './components/pallets/ItemDetailsModal';
 import PalletDetailView from './components/pallets/PalletDetailView';
+import {
+  buildDriveBackupPayload,
+  decideSmartSyncAction,
+  DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID,
+  downloadDriveBackupPayload,
+  DriveApiError,
+  findLatestDriveBackupEntry,
+  isDriveTokenExpired,
+  pushBackupToDrive,
+  requestDriveAccessToken,
+  type DriveFileEntry,
+} from './services/googleDriveService';
 import { InventoryProvider, useInventory } from './state/InventoryContext';
 import type { PalletItem } from './types';
 import { findMatchingInventoryItem } from './utils/qrParser';
@@ -36,11 +49,38 @@ function ViewFallback() {
 }
 
 function NeonPalletsRoot() {
-  const { isHydrated, pallets, items, settings } = useInventory();
+  const {
+    isHydrated,
+    pallets,
+    items,
+    auditLogs,
+    salesLedger,
+    mileageLogs,
+    stores,
+    salesAliases,
+    settings,
+    driveToken,
+    setDriveToken,
+    hasUnsyncedLocalChanges,
+    updateSettings,
+    importBackupPayload,
+    createSnapshot,
+  } = useInventory();
 
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [syncToast, setSyncToast] = useState<{
+    tone: 'ok' | 'warn' | 'err';
+    text: string;
+  } | null>(null);
+  const [syncConflict, setSyncConflict] = useState<{
+    remoteEntry: DriveFileEntry;
+    accessToken: string;
+    targetFolder: string;
+    reason: string;
+  } | null>(null);
 
   // Query-param routing (?catalog=1 and ?sku=...) — never pathname routes
   const [catalogMode, setCatalogMode] = useState<boolean>(() => {
@@ -138,6 +178,175 @@ function NeonPalletsRoot() {
     }
   };
 
+  // Auto-dismiss success sync toast after 6 seconds
+  useEffect(() => {
+    if (!syncToast || syncToast.tone !== 'ok') return;
+    const t = setTimeout(() => setSyncToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [syncToast]);
+
+  const executePushToDrive = useCallback(
+    async (accessToken: string, targetFolder: string) => {
+      const payload = buildDriveBackupPayload({
+        pallets,
+        items,
+        auditLogs,
+        salesLedger,
+        mileageLogs,
+        salesAliases,
+        stores,
+      });
+      const res = await pushBackupToDrive(accessToken, targetFolder, payload);
+      await updateSettings({
+        lastDriveSyncAt: new Date().toISOString(),
+        lastSyncedRemoteModifiedAt: res.modifiedTime,
+        lastSyncedRemoteFileId: res.fileId,
+      });
+      setSyncToast({
+        tone: 'ok',
+        text: `Synced to Drive: saved "${res.fileName}" in Neon Pallets / Backups.`,
+      });
+    },
+    [pallets, items, auditLogs, salesLedger, mileageLogs, salesAliases, stores, updateSettings]
+  );
+
+  const executePullFromDrive = useCallback(
+    async (accessToken: string, remoteEntry: DriveFileEntry) => {
+      await createSnapshot('Before Smart Sync Pull', false);
+      const pulled = await downloadDriveBackupPayload(accessToken, remoteEntry);
+      const { summary } = await importBackupPayload(pulled, { markLocalModified: false });
+      await updateSettings({
+        lastDriveSyncAt: new Date().toISOString(),
+        lastSyncedRemoteModifiedAt: remoteEntry.modifiedTime || new Date().toISOString(),
+        lastSyncedRemoteFileId: remoteEntry.id,
+      });
+      setSyncToast({
+        tone: 'ok',
+        text: `Synced from Drive: loaded ${summary.palletCount} pallet(s), ${summary.activeUnits} active / ${summary.soldUnits} sold (local Safety Snapshot saved first).`,
+      });
+    },
+    [createSnapshot, importBackupPayload, updateSettings]
+  );
+
+  const handleSmartSync = useCallback(async () => {
+    if (isSyncing) return;
+    if (!isOnline) {
+      setSyncToast({
+        tone: 'warn',
+        text: 'You are offline — changes stay safely saved on this device until you reconnect.',
+      });
+      return;
+    }
+    const clientId = (settings.googleClientId || '').trim();
+    if (!clientId) {
+      setSyncToast({
+        tone: 'warn',
+        text: 'Add your Google OAuth Client ID in Settings → Google Drive Sync to enable 1-click Sync.',
+      });
+      setSettingsOpen(true);
+      return;
+    }
+
+    setIsSyncing(true);
+    setSyncToast(null);
+    setSyncConflict(null);
+    try {
+      let tokenStr: string;
+      if (driveToken && !isDriveTokenExpired(driveToken.expiresAt)) {
+        tokenStr = driveToken.accessToken;
+      } else {
+        const fresh = await requestDriveAccessToken(clientId, {
+          fullDriveScope: settings.googleDriveFullScope ?? true,
+        });
+        setDriveToken(fresh);
+        tokenStr = fresh.accessToken;
+      }
+
+      const targetFolder =
+        (settings.driveFolderId || '').trim() || DEFAULT_NEON_PALLETS_DRIVE_FOLDER_ID;
+      const remoteLatest = await findLatestDriveBackupEntry(tokenStr, targetFolder);
+      const decision = decideSmartSyncAction({
+        hasLocalData: pallets.length > 0 || items.length > 0,
+        lastLocalModifiedAt: settings.lastLocalModifiedAt,
+        lastDriveSyncAt: settings.lastDriveSyncAt,
+        lastSyncedRemoteModifiedAt: settings.lastSyncedRemoteModifiedAt,
+        lastSyncedRemoteFileId: settings.lastSyncedRemoteFileId,
+        remoteLatest,
+      });
+
+      if (decision.action === 'push') {
+        await executePushToDrive(tokenStr, targetFolder);
+      } else if (decision.action === 'pull' && remoteLatest) {
+        await executePullFromDrive(tokenStr, remoteLatest);
+      } else if (decision.action === 'conflict' && remoteLatest) {
+        setSyncConflict({
+          remoteEntry: remoteLatest,
+          accessToken: tokenStr,
+          targetFolder,
+          reason: decision.reason,
+        });
+      } else {
+        await updateSettings({
+          lastDriveSyncAt: new Date().toISOString(),
+          ...(remoteLatest
+            ? {
+                lastSyncedRemoteModifiedAt: remoteLatest.modifiedTime,
+                lastSyncedRemoteFileId: remoteLatest.id,
+              }
+            : {}),
+        });
+        setSyncToast({
+          tone: 'ok',
+          text: 'Already up to date with Google Drive.',
+        });
+      }
+    } catch (err) {
+      if (err instanceof DriveApiError) {
+        if (err.requiresReauth) setDriveToken(null);
+        setSyncToast({ tone: 'err', text: err.message });
+      } else {
+        setSyncToast({
+          tone: 'err',
+          text: err instanceof Error ? err.message : 'Smart Sync failed.',
+        });
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [
+    isSyncing,
+    isOnline,
+    settings,
+    driveToken,
+    setDriveToken,
+    pallets.length,
+    items.length,
+    executePushToDrive,
+    executePullFromDrive,
+    updateSettings,
+  ]);
+
+  const handleResolveSyncConflict = async (choice: 'pull' | 'push') => {
+    if (!syncConflict) return;
+    const { accessToken, remoteEntry, targetFolder } = syncConflict;
+    setSyncConflict(null);
+    setIsSyncing(true);
+    try {
+      if (choice === 'pull') {
+        await executePullFromDrive(accessToken, remoteEntry);
+      } else {
+        await executePushToDrive(accessToken, targetFolder);
+      }
+    } catch (err) {
+      setSyncToast({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Conflict resolution failed.',
+      });
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   if (!isHydrated) {
     return (
       <div className="min-h-dvh bg-[#0b1020] text-slate-100 flex items-center justify-center p-6">
@@ -170,6 +379,12 @@ function NeonPalletsRoot() {
       businessName={settings.businessName}
       isOnline={isOnline}
       hasGeminiKey={Boolean(settings.geminiApiKey.trim())}
+      isSyncing={isSyncing}
+      hasUnsyncedChanges={hasUnsyncedLocalChanges}
+      lastDriveSyncAt={settings.lastDriveSyncAt}
+      onSmartSync={() => void handleSmartSync()}
+      syncToast={syncToast}
+      onDismissSyncToast={() => setSyncToast(null)}
       activeSummaryPill={activeSummaryPill}
       onOpenBoothsTransfer={() => setBoothsModalOpen(true)}
       onOpenSalesReconcile={(tab = 'reconcile') => {
@@ -279,6 +494,77 @@ function NeonPalletsRoot() {
         isOpen={boothsModalOpen}
         onClose={() => setBoothsModalOpen(false)}
       />
+
+      {/* Smart Sync Conflict Protection Dialog */}
+      <NeonDialog
+        isOpen={Boolean(syncConflict)}
+        onClose={() => setSyncConflict(null)}
+        title="Sync Conflict Protection"
+        subtitle="Both this device and Google Drive changed since your last sync"
+        maxWidthClass="max-w-lg"
+        footer={
+          <button
+            type="button"
+            onClick={() => setSyncConflict(null)}
+            className="px-4 py-2 rounded-xl border border-slate-700 bg-slate-800 text-xs font-semibold text-slate-200 cursor-pointer"
+          >
+            Cancel
+          </button>
+        }
+      >
+        {syncConflict && (
+          <div className="space-y-3 text-xs">
+            <p className="text-slate-300">{syncConflict.reason}</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="rounded-xl border border-slate-700 bg-slate-900 p-3 space-y-1">
+                <div className="font-bold text-cyan-300">This Device (Local)</div>
+                <div className="font-mono text-white">
+                  {pallets.length} pallet(s) · {items.length} listing(s)
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Edited:{' '}
+                  {settings.lastLocalModifiedAt
+                    ? new Date(settings.lastLocalModifiedAt).toLocaleString()
+                    : 'Unsynced changes'}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-700 bg-slate-900 p-3 space-y-1">
+                <div className="font-bold text-lime-300">Google Drive Latest</div>
+                <div className="font-mono text-white truncate" title={syncConflict.remoteEntry.name}>
+                  {syncConflict.remoteEntry.name}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Updated:{' '}
+                  {syncConflict.remoteEntry.modifiedTime
+                    ? new Date(syncConflict.remoteEntry.modifiedTime).toLocaleString()
+                    : 'Newer backup'}
+                </div>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleResolveSyncConflict('pull')}
+                className="px-3.5 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <CloudDownload size={15} aria-hidden="true" />
+                <span>Pull from Drive</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResolveSyncConflict('push')}
+                className="px-3.5 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <CloudUpload size={15} aria-hidden="true" />
+                <span>Push This Device</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Safe either way: <strong>Pull</strong> saves a local Safety Snapshot in Settings → Backups first, and <strong>Push</strong> saves a new timestamped file in Drive without deleting older Drive backups.
+            </p>
+          </div>
+        )}
+      </NeonDialog>
 
       {/* Lazy M4 Modals */}
       <Suspense fallback={null}>

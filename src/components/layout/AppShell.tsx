@@ -5,11 +5,13 @@ import {
   Camera,
   ClipboardCheck,
   LayoutDashboard,
+  Loader2,
   Menu,
   MessageSquareText,
   PackagePlus,
   QrCode,
   Receipt,
+  RefreshCw,
   Settings,
   Sparkles,
   TrendingDown,
@@ -27,6 +29,12 @@ export interface AppShellProps {
   businessName: string;
   isOnline: boolean;
   hasGeminiKey: boolean;
+  isSyncing?: boolean;
+  hasUnsyncedChanges?: boolean;
+  lastDriveSyncAt?: string;
+  onSmartSync?: () => void;
+  syncToast?: { tone: 'ok' | 'warn' | 'err'; text: string } | null;
+  onDismissSyncToast?: () => void;
   onOpenBoothsTransfer: () => void;
   onOpenSalesReconcile: (tab?: 'reconcile' | 'cash_sale' | 'history') => void;
   onOpenTagPrint: (filter?: 'active' | 'unprinted' | 'recent' | 'all') => void;
@@ -45,6 +53,12 @@ export default function AppShell({
   businessName,
   isOnline,
   hasGeminiKey,
+  isSyncing = false,
+  hasUnsyncedChanges = false,
+  lastDriveSyncAt,
+  onSmartSync,
+  syncToast,
+  onDismissSyncToast,
   onOpenBoothsTransfer,
   onOpenSalesReconcile,
   onOpenTagPrint,
@@ -146,6 +160,38 @@ export default function AppShell({
               <span className="hidden sm:inline">{isOnline ? 'Online' : 'Offline'}</span>
             </span>
 
+            {onSmartSync && (
+              <button
+                type="button"
+                disabled={isSyncing}
+                onClick={onSmartSync}
+                aria-label="One-Click Smart Sync with Google Drive"
+                title={
+                  lastDriveSyncAt
+                    ? `Smart Sync with Google Drive (last synced ${new Date(lastDriveSyncAt).toLocaleString()})`
+                    : 'One-Click Smart Sync with Google Drive'
+                }
+                className={`touch-target relative inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                  hasUnsyncedChanges
+                    ? 'bg-cyan-400/20 hover:bg-cyan-400/30 text-cyan-200 border-cyan-400/50'
+                    : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border-slate-700'
+                }`}
+              >
+                {isSyncing ? (
+                  <Loader2 size={14} className="animate-spin text-cyan-300" aria-hidden="true" />
+                ) : (
+                  <RefreshCw size={14} className="text-cyan-300" aria-hidden="true" />
+                )}
+                <span>{isSyncing ? 'Syncing' : 'Sync'}</span>
+                {hasUnsyncedChanges && !isSyncing && (
+                  <span
+                    className="h-2 w-2 rounded-full bg-lime-400 shrink-0"
+                    title="Local changes ready to sync to Drive"
+                  />
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onOpenSalesReconcile('reconcile')}
@@ -193,6 +239,31 @@ export default function AppShell({
         </div>
 
         {/* Collapsible Quick Tools Strip */}
+        {syncToast && (
+          <div
+            role="status"
+            className={`border-t px-3 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 ${
+              syncToast.tone === 'err'
+                ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                : syncToast.tone === 'warn'
+                  ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                  : 'bg-lime-500/15 border-lime-400/40 text-lime-200'
+            }`}
+          >
+            <span className="max-w-7xl mx-auto flex-1 truncate">{syncToast.text}</span>
+            {onDismissSyncToast && (
+              <button
+                type="button"
+                onClick={onDismissSyncToast}
+                aria-label="Dismiss sync notification"
+                className="p-1 rounded-lg hover:bg-black/20 cursor-pointer shrink-0"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+
         {toolsDrawerOpen && (
           <div className="border-t border-slate-800 bg-[#11182c] px-3 sm:px-6 py-3">
             <div className="max-w-7xl mx-auto grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
