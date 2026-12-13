@@ -62,6 +62,12 @@ import {
   mergeNewIntakeItemsIntoExistingStock,
   type StagedGroupingItem,
 } from '../../utils/itemGroupingHelper';
+import {
+  DEFAULT_PHOTO_BATCH_SIZE,
+  MAX_MASS_PHOTO_UPLOAD,
+  runBatchedPhotoProcessor,
+  type PhotoBatchProgress,
+} from '../../utils/photoBatchHelper';
 import { formatBoothOptionLabel, normalizeBoothNumber } from '../../utils/storeDirectory';
 
 export interface IntakeViewProps {
@@ -164,6 +170,8 @@ export default function IntakeView({
   const [stagedItems, setStagedItems] = useState<StagedItem[]>([]);
   const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
   const [isBusy, setIsBusy] = useState(false);
+  const [photoBatchProgress, setPhotoBatchProgress] = useState<PhotoBatchProgress | null>(null);
+  const cancelPhotoBatchRef = useRef(false);
 
   // Mode 1: Manifest Text/File
   const [manifestText, setManifestText] = useState('');
@@ -447,65 +455,122 @@ export default function IntakeView({
     if (files.length === 0) return;
     setIsBusy(true);
     setNotice(null);
-    try {
-      const compressed = await Promise.all(
-        files.slice(0, 6).map((f) => compressFileForIntakeSinglePass(f))
-      );
-      const res = await analyzeProductImage(
-        compressed.map((c) => ({ base64Data: c.aiBase64Data, mimeType: c.mimeType })),
-        {
-          apiKey: settings.geminiApiKey,
-          model: settings.geminiModel,
-          isToolPhotoScan: true,
-        }
-      );
+    cancelPhotoBatchRef.current = false;
 
-      if (!res.ok) {
-        setNotice({ tone: 'error', text: res.message });
+    try {
+      const summary = await runBatchedPhotoProcessor({
+        files,
+        maxPhotos: MAX_MASS_PHOTO_UPLOAD,
+        batchSize: DEFAULT_PHOTO_BATCH_SIZE,
+        interBatchDelayMs: files.length > DEFAULT_PHOTO_BATCH_SIZE ? 350 : 0,
+        shouldCancel: () => cancelPhotoBatchRef.current,
+        onProgress: (progress) => setPhotoBatchProgress(progress),
+        processBatch: async (batch, meta) => {
+          const compressed = await Promise.all(
+            batch.map((f) => compressFileForIntakeSinglePass(f))
+          );
+          const res = await analyzeProductImage(
+            compressed.map((c) => ({ base64Data: c.aiBase64Data, mimeType: c.mimeType })),
+            {
+              apiKey: settings.geminiApiKey,
+              model: settings.geminiModel,
+              isToolPhotoScan: true,
+            }
+          );
+
+          if (!res.ok) {
+            return {
+              itemsStaged: 0,
+              errorMessage: res.message,
+              fatal: res.code === 'MISSING_API_KEY' || res.code === 'OFFLINE',
+            };
+          }
+
+          if (!res.hasValidInventory || res.items.length === 0) {
+            return {
+              itemsStaged: 0,
+              modelUsed: res.modelUsed,
+              errorMessage:
+                res.rejectionReason ||
+                `No sellable tools detected in photos ${meta.startPhoto}–${meta.endPhoto}.`,
+            };
+          }
+
+          const mapped: StagedItem[] = [];
+          for (let i = 0; i < res.items.length; i++) {
+            const g: GeminiParsedItem = res.items[i];
+            const srcIdx =
+              g.sourceImageIndex !== undefined && compressed[g.sourceImageIndex]
+                ? g.sourceImageIndex
+                : 0;
+            const srcPhoto = compressed[srcIdx]?.persistentDataUrl || '';
+            let itemPhoto = srcPhoto;
+            if (g.box2d && srcPhoto) {
+              const cropped = await cropItemFromGroupToPersistentDataUrl(srcPhoto, g.box2d);
+              if (cropped) itemPhoto = cropped;
+            }
+
+            mapped.push({
+              id: `stg-ai-${Date.now()}-${meta.batchIndex}-${i}`,
+              name: g.name,
+              sku: g.sku || g.modelNumber || `TOOL-${meta.startPhoto + i}`,
+              modelNumber: g.modelNumber,
+              description: g.description,
+              msrp: g.msrp,
+              resaleValue:
+                Number(((g.msrp || 0) * (msrpPct / 100)).toFixed(2)) || g.resaleValue,
+              quantity: g.quantity,
+              status: g.status,
+              condition: g.condition || (g.status === 'Damaged' ? 'Damaged' : 'New'),
+              imageUrl: itemPhoto,
+              fleaMarketNotes: g.fleaMarketNotes,
+            });
+          }
+
+          // Stream items into Staging Queue after every batch so progress is preserved live
+          setStagedItems((prev) => mergeIncomingStagedItems(prev, mapped).items);
+
+          return {
+            itemsStaged: mapped.length,
+            modelUsed: res.modelUsed,
+          };
+        },
+      });
+
+      if (summary.fatalError) {
+        setNotice({ tone: 'error', text: summary.fatalError });
         return;
       }
 
-      if (!res.hasValidInventory || res.items.length === 0) {
+      const notes: string[] = [];
+      if (summary.droppedPhotos > 0) {
+        notes.push(`capped at ${MAX_MASS_PHOTO_UPLOAD} (${summary.droppedPhotos} extra skipped)`);
+      }
+      if (summary.cancelled) {
+        notes.push('stopped early — staged items kept');
+      }
+      if (summary.failedBatches > 0 && summary.totalItemsStaged > 0) {
+        notes.push(`${summary.failedBatches} batch(es) skipped/empty`);
+      }
+
+      if (summary.totalItemsStaged === 0) {
         setNotice({
           tone: 'error',
-          text: res.rejectionReason || 'No sellable tools or merchandise detected in photo.',
+          text:
+            summary.lastError ||
+            `No sellable tools or merchandise detected across ${summary.processedPhotos} photo(s).`,
         });
-        return;
-      }
-
-      const mapped: StagedItem[] = [];
-      for (let i = 0; i < res.items.length; i++) {
-        const g: GeminiParsedItem = res.items[i];
-        const srcIdx =
-          g.sourceImageIndex !== undefined && compressed[g.sourceImageIndex]
-            ? g.sourceImageIndex
-            : 0;
-        const srcPhoto = compressed[srcIdx]?.persistentDataUrl || '';
-        let itemPhoto = srcPhoto;
-        if (g.box2d && srcPhoto) {
-          const cropped = await cropItemFromGroupToPersistentDataUrl(srcPhoto, g.box2d);
-          if (cropped) itemPhoto = cropped;
-        }
-
-        mapped.push({
-          id: `stg-ai-${Date.now()}-${i}`,
-          name: g.name,
-          sku: g.sku || g.modelNumber || `TOOL-${i + 1}`,
-          modelNumber: g.modelNumber,
-          description: g.description,
-          msrp: g.msrp,
-          resaleValue:
-            Number(((g.msrp || 0) * (msrpPct / 100)).toFixed(2)) || g.resaleValue,
-          quantity: g.quantity,
-          status: g.status,
-          condition: g.condition || (g.status === 'Damaged' ? 'Damaged' : 'New'),
-          imageUrl: itemPhoto,
-          fleaMarketNotes: g.fleaMarketNotes,
+      } else {
+        const suffix = notes.length > 0 ? ` (${notes.join('; ')})` : '';
+        const modelTag = summary.lastModelUsed ? ` via ${summary.lastModelUsed}` : '';
+        setNotice({
+          tone: 'info',
+          text: `Staged ${summary.totalItemsStaged} item(s) from ${summary.processedPhotos}/${summary.acceptedPhotos} photo(s)${modelTag}${suffix}.`,
         });
       }
-
-      stageIncomingItems(mapped, `Gemini Vision (${res.modelUsed})`);
     } finally {
+      setPhotoBatchProgress(null);
+      cancelPhotoBatchRef.current = false;
       setIsBusy(false);
     }
   };
@@ -896,7 +961,7 @@ export default function IntakeView({
             <div>
               <h2 className="text-sm font-bold text-white">Live Camera &amp; Group-Photo AI Scanner</h2>
               <p className="text-xs text-slate-400">
-                Identifies single tools or spaced-out group photos with automatic box2d bounding-box cropping.
+                Mass-upload up to {MAX_MASS_PHOTO_UPLOAD} photos at once (auto-batched {DEFAULT_PHOTO_BATCH_SIZE} at a time for mobile safety) or snap spaced-out group photos with automatic box2d cropping.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -913,10 +978,12 @@ export default function IntakeView({
               />
               <button
                 type="button"
+                disabled={isBusy}
                 onClick={() => photoUploadRef.current?.click()}
-                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                <Upload size={14} /> Upload Tool Photo(s)
+                {isBusy ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+                <span>Upload Tool Photo(s) (up to {MAX_MASS_PHOTO_UPLOAD})</span>
               </button>
               {!cameraActive ? (
                 <button
@@ -937,6 +1004,53 @@ export default function IntakeView({
               )}
             </div>
           </div>
+
+          {photoBatchProgress && (
+            <div
+              role="status"
+              className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 p-3 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-cyan-200 flex items-center gap-1.5">
+                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                  <span>{photoBatchProgress.statusText}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelPhotoBatchRef.current = true;
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-[11px] font-bold cursor-pointer"
+                >
+                  Stop After Batch
+                </button>
+              </div>
+              <div className="h-2 rounded-full bg-slate-900 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-400 to-lime-400 transition-all duration-300"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        (photoBatchProgress.processedPhotos /
+                          Math.max(1, photoBatchProgress.totalPhotos)) *
+                          100
+                      )
+                    )}%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
+                <span>
+                  Batch {photoBatchProgress.currentBatch}/{photoBatchProgress.totalBatches} ·{' '}
+                  {photoBatchProgress.processedPhotos}/{photoBatchProgress.totalPhotos} photos
+                </span>
+                <span className="text-lime-300">
+                  {photoBatchProgress.stagedItemsSoFar} item(s) staged
+                </span>
+              </div>
+            </div>
+          )}
 
           {cameraActive && (
             <div className="space-y-2">
