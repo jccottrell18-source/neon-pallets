@@ -1,11 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowRight,
   ArrowUpRight,
   CheckSquare,
   ExternalLink,
+  FileText,
   Layers,
+  Loader2,
   MapPin,
   Package,
   Plus,
@@ -13,6 +15,7 @@ import {
   Receipt,
   RefreshCw,
   Search,
+  Split,
   Square,
   Store,
   Trash2,
@@ -20,16 +23,33 @@ import {
   AlertTriangle,
   Clock,
   Sparkles,
+  Upload,
 } from 'lucide-react';
+import { saveAttachmentRecord } from '../../db/indexedDb';
+import { analyzeReceiptDocument } from '../../services/geminiService';
 import { useInventory } from '../../state/InventoryContext';
-import { getItemRootId, type Pallet, type PalletItem } from '../../types';
+import { getItemRootId, type Pallet, type PalletDocument, type PalletItem } from '../../types';
 import { getPalletLandedCost } from '../../utils/costCalculator';
 import {
   formatBoothOptionLabel,
   formatBoothShortLabel,
   normalizeBoothNumber,
 } from '../../utils/storeDirectory';
-import { getRenderableImageSrc, parseImageUrls, sanitizeExternalUrl } from '../../utils/imageUtils';
+import {
+  compressFileForIntakeSinglePass,
+  getRenderableImageSrc,
+  parseImageUrls,
+  readFileAsDataUrl,
+  sanitizeExternalUrl,
+} from '../../utils/imageUtils';
+import { extractPdfTextAndPages } from '../../utils/pdfDocumentHelper';
+import {
+  buildPlannedPalletsFromReceipt,
+  materializePalletsFromPlan,
+  type ParsedReceiptData,
+  type PlannedPalletFromReceipt,
+  type ReceiptGroupingMode,
+} from '../../utils/receiptSplitHelper';
 import NeonDialog from '../layout/NeonDialog';
 
 export interface DashboardViewProps {
@@ -84,9 +104,9 @@ export default function DashboardView({
   const [invStatus, setInvStatus] = useState<'All' | 'Active' | 'Sold' | 'Stolen' | 'Damaged' | 'Stale'>('All');
   const [invBooth, setInvBooth] = useState<string>('All');
 
-  // Create Pallet Modal (single or bulk multi-line)
+  // Create Pallet Modal (single, AI receipt scan, or bulk multi-line)
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [createMode, setCreateMode] = useState<'single' | 'bulk'>('single');
+  const [createMode, setCreateMode] = useState<'single' | 'receipt' | 'bulk'>('single');
   const [newName, setNewName] = useState('');
   const [newMerchPrice, setNewMerchPrice] = useState('');
   const [newPremium, setNewPremium] = useState('');
@@ -97,6 +117,21 @@ export default function DashboardView({
   const [newBooth, setNewBooth] = useState(() => settings.preferredBoothNumber || '713-CRA');
   const [newLocationNote, setNewLocationNote] = useState('');
   const [bulkLinesText, setBulkLinesText] = useState('');
+
+  // AI Receipt / Multi-Page Invoice PDF Scanner state
+  const receiptFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [receiptBusy, setReceiptBusy] = useState(false);
+  const [receiptStatus, setReceiptStatus] = useState<{
+    tone: 'info' | 'error';
+    text: string;
+  } | null>(null);
+  const [receiptSourceFile, setReceiptSourceFile] = useState<File | null>(null);
+  const [receiptModelUsed, setReceiptModelUsed] = useState('');
+  const [scannedReceipt, setScannedReceipt] = useState<ParsedReceiptData | null>(null);
+  const [receiptGroupingMode, setReceiptGroupingMode] =
+    useState<ReceiptGroupingMode>('combine_invoice');
+  const [plannedReceiptPallets, setPlannedReceiptPallets] = useState<PlannedPalletFromReceipt[]>([]);
+  const [attachReceiptDoc, setAttachReceiptDoc] = useState(true);
 
   // Quick assign unassigned items
   const [quickAssignTarget, setQuickAssignTarget] = useState(() => settings.preferredBoothNumber || '713-CRA');
@@ -365,6 +400,120 @@ export default function DashboardView({
     [items]
   );
 
+  const resetReceiptScanner = () => {
+    setReceiptSourceFile(null);
+    setScannedReceipt(null);
+    setPlannedReceiptPallets([]);
+    setReceiptGroupingMode('combine_invoice');
+    setReceiptStatus(null);
+    setReceiptModelUsed('');
+  };
+
+  const applyReceiptAndPlan = (nextReceipt: ParsedReceiptData, nextMode: ReceiptGroupingMode) => {
+    setScannedReceipt(nextReceipt);
+    setReceiptGroupingMode(nextMode);
+    setPlannedReceiptPallets(buildPlannedPalletsFromReceipt(nextReceipt, nextMode));
+  };
+
+  const handleScanReceiptFile = async (file: File | undefined) => {
+    if (!file) return;
+    setReceiptBusy(true);
+    setReceiptStatus({ tone: 'info', text: `Inspecting "${file.name}"...` });
+    setReceiptSourceFile(file);
+    try {
+      const lower = file.name.toLowerCase();
+      let images: Array<{ base64Data: string; mimeType: string }> = [];
+      let text = '';
+      let pageCount = 1;
+
+      if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
+        setReceiptStatus({
+          tone: 'info',
+          text: `Rendering PDF page(s) from "${file.name}" for Gemini AI...`,
+        });
+        const extracted = await extractPdfTextAndPages(file, {
+          maxTextPages: 25,
+          maxImagePages: 10,
+          forceRenderImages: true,
+        });
+        text = extracted.extractedText;
+        pageCount = extracted.pageCount;
+        images = extracted.pageImages.map((p) => ({
+          base64Data: p.base64Data,
+          mimeType: p.mimeType,
+        }));
+        setReceiptStatus({
+          tone: 'info',
+          text: extracted.isScannedImagePdf
+            ? `Scanning ${images.length} image PDF page(s) with Gemini AI...`
+            : `Analyzing ${pageCount} PDF page(s) with Gemini AI...`,
+        });
+      } else if (file.type.startsWith('image/')) {
+        const compressed = await compressFileForIntakeSinglePass(file);
+        images = [{ base64Data: compressed.aiBase64Data, mimeType: compressed.mimeType }];
+        setReceiptStatus({ tone: 'info', text: 'Scanning receipt photo with Gemini AI...' });
+      } else {
+        text = await file.text();
+        setReceiptStatus({ tone: 'info', text: 'Analyzing receipt text with Gemini AI...' });
+      }
+
+      const aiRes = await analyzeReceiptDocument(
+        { images, text, fileName: file.name, pageCount },
+        {
+          apiKey: settings.geminiApiKey,
+          model: settings.geminiModel,
+        }
+      );
+
+      if (!aiRes.ok) {
+        setReceiptStatus({ tone: 'error', text: aiRes.message });
+        return;
+      }
+
+      if (!aiRes.isReceiptOrInvoice || !aiRes.receipt) {
+        setReceiptStatus({
+          tone: 'error',
+          text:
+            aiRes.rejectionReason ||
+            'Could not read auction lots or totals from that file. Try a clearer scan or enter manually.',
+        });
+        return;
+      }
+
+      const receipt = aiRes.receipt;
+      setReceiptModelUsed(aiRes.modelUsed);
+      setNewSupplier(receipt.supplier);
+      setNewDatePurchased(receipt.purchaseDate);
+      // Default to grouping the entire invoice (even multi-page / multi-lot) into 1 pallet
+      applyReceiptAndPlan(receipt, 'combine_invoice');
+      setReceiptStatus({
+        tone: 'info',
+        text: `Parsed ${receipt.lots.length || 1} lot(s) across ${receipt.pageCount || pageCount} page(s) via ${aiRes.modelUsed}. Defaulted to 1 combined pallet for this invoice.`,
+      });
+    } catch (err) {
+      setReceiptStatus({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to scan receipt file.',
+      });
+    } finally {
+      setReceiptBusy(false);
+    }
+  };
+
+  const handleUpdateReceiptTotal = (
+    field: 'merchandiseSubtotal' | 'buyersPremiumTotal' | 'inboundFreightTotal' | 'taxTotal',
+    rawValue: string
+  ) => {
+    if (!scannedReceipt) return;
+    const val = Math.max(0, Number(rawValue) || 0);
+    const next: ParsedReceiptData = {
+      ...scannedReceipt,
+      [field]: val,
+      otherFeesTotal: field === 'taxTotal' ? 0 : scannedReceipt.otherFeesTotal,
+    };
+    applyReceiptAndPlan(next, receiptGroupingMode);
+  };
+
   const handleCreatePallet = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanBooth = normalizeBoothNumber(newBooth);
@@ -373,6 +522,57 @@ export default function DashboardView({
         boothNumber: cleanBooth,
         ...(newLocationNote.trim() ? { address: newLocationNote.trim() } : {}),
       });
+    }
+
+    if (createMode === 'receipt') {
+      if (plannedReceiptPallets.length === 0) return;
+      let attachedDoc: PalletDocument | undefined;
+      if (attachReceiptDoc && receiptSourceFile) {
+        try {
+          const dataUrl = await readFileAsDataUrl(receiptSourceFile);
+          const docId = `doc-${Date.now()}`;
+          await saveAttachmentRecord({
+            id: docId,
+            fileName: receiptSourceFile.name,
+            mimeType: receiptSourceFile.type || 'application/pdf',
+            size: receiptSourceFile.size,
+            dataUrl,
+            category: 'receipt',
+            createdAt: new Date().toISOString(),
+          });
+          attachedDoc = {
+            id: docId,
+            name: receiptSourceFile.name,
+            url: dataUrl,
+            docType: 'receipt',
+            uploadedAt: new Date().toISOString(),
+          };
+        } catch {
+          // Proceed with creating pallets even if optional attachment save fails
+        }
+      }
+
+      const syncedPlan = plannedReceiptPallets.map((p) => ({
+        ...p,
+        supplier: newSupplier.trim() || p.supplier,
+        datePurchased: newDatePurchased || p.datePurchased,
+      }));
+      const created = materializePalletsFromPlan(syncedPlan, {
+        boothNumber: cleanBooth || undefined,
+        storeLocation: newLocationNote.trim() || undefined,
+        attachedDoc,
+      });
+
+      for (const p of created) {
+        await addPallet(p);
+      }
+      resetReceiptScanner();
+      setNewSupplier('');
+      setShowCreateModal(false);
+      if (created.length === 1) {
+        onSelectPallet(created[0].id);
+      }
+      return;
     }
 
     if (createMode === 'single') {
@@ -1143,14 +1343,23 @@ export default function DashboardView({
             <button
               type="submit"
               form="create-pallet-form"
-              className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-xs font-bold cursor-pointer"
+              disabled={
+                createMode === 'receipt' && (receiptBusy || plannedReceiptPallets.length === 0)
+              }
+              className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
             >
-              {createMode === 'single' ? 'Create Pallet' : 'Create All Pallets'}
+              {createMode === 'single'
+                ? 'Create Pallet'
+                : createMode === 'receipt'
+                  ? plannedReceiptPallets.length > 1
+                    ? `Create ${plannedReceiptPallets.length} Pallets`
+                    : 'Create 1 Pallet'
+                  : 'Create All Pallets'}
             </button>
           </>
         }
       >
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => setCreateMode('single')}
@@ -1161,6 +1370,18 @@ export default function DashboardView({
             }`}
           >
             Single Pallet (4-Part Cost)
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreateMode('receipt')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+              createMode === 'receipt'
+                ? 'bg-lime-400/20 text-lime-300 border border-lime-400/40'
+                : 'bg-slate-800 text-slate-300'
+            }`}
+          >
+            <Sparkles size={13} aria-hidden="true" />
+            <span>Scan Receipt / PDF (AI)</span>
           </button>
           <button
             type="button"
@@ -1176,7 +1397,256 @@ export default function DashboardView({
         </div>
 
         <form id="create-pallet-form" onSubmit={(e) => void handleCreatePallet(e)} className="space-y-3 min-w-0">
-          {createMode === 'single' ? (
+          {createMode === 'receipt' ? (
+            <div className="space-y-3 min-w-0">
+              <div className="rounded-xl border border-slate-700/80 bg-slate-900/80 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <FileText size={14} className="text-lime-300" aria-hidden="true" />
+                      <span>Auction Settlement PDF or Receipt Photo</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Reads scanned image PDFs (1–10+ pages) and photos with Gemini Vision. Groups the full invoice into 1 pallet by default, or split multi-lot receipts per lot.
+                    </p>
+                  </div>
+                  <input
+                    ref={receiptFileInputRef}
+                    type="file"
+                    accept=".pdf,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleScanReceiptFile(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={receiptBusy}
+                    onClick={() => receiptFileInputRef.current?.click()}
+                    className="px-3 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {receiptBusy ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <Upload size={14} />
+                    )}
+                    <span>{scannedReceipt ? 'Scan Different File' : 'Upload Receipt PDF / Photo'}</span>
+                  </button>
+                </div>
+
+                {receiptStatus && (
+                  <div
+                    role="status"
+                    className={`rounded-lg px-3 py-2 text-xs border ${
+                      receiptStatus.tone === 'error'
+                        ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                        : 'bg-cyan-500/10 border-cyan-400/30 text-cyan-200'
+                    }`}
+                  >
+                    {receiptStatus.text}
+                  </div>
+                )}
+              </div>
+
+              {scannedReceipt && (
+                <div className="space-y-3">
+                  {/* Invoice metadata & grouping toggle */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                      <span>
+                        <strong className="text-white">{scannedReceipt.lots.length || 1} lot(s)</strong>
+                        {' · '}
+                        {scannedReceipt.pageCount || 1} page(s)
+                        {scannedReceipt.invoiceNumber ? ` · Inv #${scannedReceipt.invoiceNumber}` : ''}
+                      </span>
+                      {receiptModelUsed && (
+                        <span className="font-mono text-cyan-300">{receiptModelUsed}</span>
+                      )}
+                    </div>
+
+                    {scannedReceipt.lots.length > 1 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-300 flex items-center gap-1">
+                          <Split size={12} className="text-cyan-300" aria-hidden="true" />
+                          <span>Multi-Lot Invoice Grouping</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => applyReceiptAndPlan(scannedReceipt, 'combine_invoice')}
+                            className={`px-3 py-2 rounded-xl text-left text-xs border cursor-pointer ${
+                              receiptGroupingMode === 'combine_invoice'
+                                ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-200 font-bold'
+                                : 'bg-slate-900 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            <div>1 Pallet — Entire Invoice (Default)</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              Combine all {scannedReceipt.lots.length} lots into one pallet buy
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyReceiptAndPlan(scannedReceipt, 'split_by_lot')}
+                            className={`px-3 py-2 rounded-xl text-left text-xs border cursor-pointer ${
+                              receiptGroupingMode === 'split_by_lot'
+                                ? 'bg-lime-400/15 border-lime-400/50 text-lime-200 font-bold'
+                                : 'bg-slate-900 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            <div>Split by Lot ({scannedReceipt.lots.length} Pallets)</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              Pro-rata buyer&apos;s premium, freight &amp; tax
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Editable Invoice-Level 4-Part Totals */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label
+                          htmlFor="receipt-merch-total"
+                          className="block text-[11px] font-semibold text-slate-400 mb-0.5"
+                        >
+                          Lot / Hammer Total ($)
+                        </label>
+                        <input
+                          id="receipt-merch-total"
+                          type="number"
+                          step="0.01"
+                          value={scannedReceipt.merchandiseSubtotal}
+                          onChange={(e) =>
+                            handleUpdateReceiptTotal('merchandiseSubtotal', e.target.value)
+                          }
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="receipt-premium-total"
+                          className="block text-[11px] font-semibold text-slate-400 mb-0.5"
+                        >
+                          Buyer&apos;s Premium ($)
+                        </label>
+                        <input
+                          id="receipt-premium-total"
+                          type="number"
+                          step="0.01"
+                          value={scannedReceipt.buyersPremiumTotal}
+                          onChange={(e) =>
+                            handleUpdateReceiptTotal('buyersPremiumTotal', e.target.value)
+                          }
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="receipt-freight-total"
+                          className="block text-[11px] font-semibold text-slate-400 mb-0.5"
+                        >
+                          Inbound Freight ($)
+                        </label>
+                        <input
+                          id="receipt-freight-total"
+                          type="number"
+                          step="0.01"
+                          value={scannedReceipt.inboundFreightTotal}
+                          onChange={(e) =>
+                            handleUpdateReceiptTotal('inboundFreightTotal', e.target.value)
+                          }
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="receipt-other-total"
+                          className="block text-[11px] font-semibold text-slate-400 mb-0.5"
+                        >
+                          Tax / Other Landed Fees ($)
+                        </label>
+                        <input
+                          id="receipt-other-total"
+                          type="number"
+                          step="0.01"
+                          value={Number(
+                            (
+                              (scannedReceipt.taxTotal || 0) +
+                              (scannedReceipt.otherFeesTotal || 0)
+                            ).toFixed(2)
+                          )}
+                          onChange={(e) => handleUpdateReceiptTotal('taxTotal', e.target.value)}
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Planned Pallets Preview */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-slate-200">
+                        Pallets to Create ({plannedReceiptPallets.length})
+                      </span>
+                      <span className="font-mono font-bold text-lime-300">
+                        Total:{' '}
+                        {fmtUsd(
+                          plannedReceiptPallets.reduce((s, p) => s + p.purchaseCost, 0)
+                        )}
+                      </span>
+                    </div>
+
+                    {plannedReceiptPallets.map((plan, idx) => (
+                      <div
+                        key={plan.tempId}
+                        className="rounded-xl border border-slate-700/80 bg-slate-900 p-2.5 space-y-1.5"
+                      >
+                        <input
+                          type="text"
+                          aria-label={`Planned pallet ${idx + 1} name`}
+                          value={plan.name}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPlannedReceiptPallets((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, name: val } : row))
+                            );
+                          }}
+                          className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-white outline-none focus:border-cyan-400"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-300">
+                          <span>
+                            Hammer {fmtUsd(plan.merchandisePrice)} + Prem {fmtUsd(plan.buyersPremium)}
+                            {plan.inboundFreight > 0 ? ` + Frt ${fmtUsd(plan.inboundFreight)}` : ''}
+                            {plan.otherLandedFees > 0 ? ` + Tax/Fees ${fmtUsd(plan.otherLandedFees)}` : ''}
+                          </span>
+                          <span className="font-bold text-cyan-300">
+                            = {fmtUsd(plan.purchaseCost)}
+                          </span>
+                        </div>
+                        {plan.notes && (
+                          <p className="text-[11px] text-slate-400 line-clamp-2">{plan.notes}</p>
+                        )}
+                      </div>
+                    ))}
+
+                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={attachReceiptDoc}
+                        onChange={(e) => setAttachReceiptDoc(e.target.checked)}
+                        className="rounded border-slate-600 bg-slate-900 text-cyan-400"
+                      />
+                      <span>
+                        Attach &ldquo;{receiptSourceFile?.name || 'receipt'}&rdquo; to pallet Invoice Vault
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : createMode === 'single' ? (
             <>
               <div>
                 <label htmlFor="new-pallet-name" className="block text-xs font-semibold text-slate-300 mb-1">

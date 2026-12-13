@@ -1,5 +1,10 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { PalletItem, SalesLedgerRow } from '../types';
+import {
+  normalizeReceiptDateToIso,
+  type ParsedReceiptData,
+  type ReceiptLotDraft,
+} from '../utils/receiptSplitHelper';
 
 export const GEMINI_FALLBACK_MODELS = [
   'gemini-3.6-flash',
@@ -125,6 +130,16 @@ export type GeminiBarcodeLookupResult =
   | {
       ok: true;
       item: GeminiParsedItem;
+      modelUsed: string;
+    }
+  | GeminiErrorResult;
+
+export type GeminiReceiptResult =
+  | {
+      ok: true;
+      isReceiptOrInvoice: boolean;
+      rejectionReason?: string;
+      receipt?: ParsedReceiptData;
       modelUsed: string;
     }
   | GeminiErrorResult;
@@ -287,10 +302,11 @@ function splitTextManifestIntoChunks(text: string, maxLinesPerChunk = 80): strin
 }
 
 function normalizeImageInputs(
-  images: ImageInput[]
+  images: ImageInput[],
+  maxImages = 6
 ): Array<{ data: string; mimeType: string }> {
   const out: Array<{ data: string; mimeType: string }> = [];
-  for (const im of images.slice(0, 6)) {
+  for (const im of images.slice(0, maxImages)) {
     const raw = (im?.imageBase64 || im?.base64Data || im?.dataUrl || '').trim();
     if (!raw) continue;
     const mimeMatch = raw.match(/^data:([^;]+);base64,/i);
@@ -579,8 +595,8 @@ export async function analyzeManifestText(
   }
 
   const systemInstruction = `Expert wholesale pallet manifest parser & appraiser.
-1. Parse EVERY line item accurately (never copy row 1 onto other rows).
-2. Detect pallet headers (e.g. "NP11", "NP15", "Pallet #1"), "palletCost", and tag items with "palletName" & "palletCost".
+1. Parse EVERY line item accurately across all pages (never copy row 1 onto other rows, and ignore page headers/footers or payment total lines).
+2. SINGLE-INVOICE GROUPING RULE: Everything listed on one pickup invoice or auction settlement — even if it spans multiple pages (e.g. 2 to 5+ pages) — belongs to ONE pallet by default unless the manifest explicitly declares distinct pallet sections (e.g. "NP11", "NP15", "Pallet #1", "Pallet #2"). When explicit pallet headers exist, tag each item with its "palletName" & "palletCost".
 3. Keep "description" <=8 words and "fleaMarketNotes" <=5 words. Estimate realistic US retail "msrp" if missing; set "resaleValue" = 0.80 * msrp. Map status to 'Active' or 'Damaged' (default 'Active').`;
 
   const chunks = splitTextManifestIntoChunks(trimmed, 80);
@@ -1008,5 +1024,354 @@ If the barcode is unrecognized or fictional and you cannot identify a real produ
     ok: true,
     item: parsed,
     modelUsed: res.modelUsed,
+  };
+}
+
+const RECEIPT_DOCUMENT_RESPONSE_SCHEMA: Record<string, unknown> = {
+  type: Type.OBJECT,
+  properties: {
+    isReceiptOrInvoice: { type: Type.BOOLEAN },
+    rejectionReason: { type: Type.STRING },
+    supplier: { type: Type.STRING },
+    auctionTitle: { type: Type.STRING },
+    invoiceNumber: { type: Type.STRING },
+    purchaseDate: { type: Type.STRING },
+    merchandiseSubtotal: { type: Type.NUMBER },
+    buyersPremiumTotal: { type: Type.NUMBER },
+    inboundFreightTotal: { type: Type.NUMBER },
+    taxTotal: { type: Type.NUMBER },
+    otherFeesTotal: { type: Type.NUMBER },
+    settlementTotal: { type: Type.NUMBER },
+    lots: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          lotNumber: { type: Type.STRING },
+          title: { type: Type.STRING },
+          description: { type: Type.STRING },
+          quantity: { type: Type.INTEGER },
+          hammerPrice: { type: Type.NUMBER },
+          buyersPremium: { type: Type.NUMBER },
+          inboundFreight: { type: Type.NUMBER },
+          tax: { type: Type.NUMBER },
+          otherFees: { type: Type.NUMBER },
+        },
+        required: ['lotNumber', 'title', 'hammerPrice'],
+      },
+    },
+  },
+  required: ['isReceiptOrInvoice', 'supplier', 'lots'],
+};
+
+function sanitizeNonNegativeMoney(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num * 100) / 100;
+}
+
+/**
+ * Parses an auction settlement receipt or wholesale pickup invoice from scanned PDF page images,
+ * phone camera photos, extracted PDF text, or a combination of both.
+ * Works seamlessly across 1-page and multi-page (e.g. 5+ page) invoices, extracting all lots
+ * and 4-component landed cost totals (merchandise/hammer, buyer's premium, freight, tax/other).
+ */
+export async function analyzeReceiptDocument(
+  input: {
+    images?: ImageInput[];
+    text?: string;
+    fileName?: string;
+    pageCount?: number;
+  },
+  opts: GeminiConfig
+): Promise<GeminiReceiptResult> {
+  const normalizedImages = normalizeImageInputs(input.images || [], 10);
+  const cleanText = String(input.text || '').trim();
+
+  if (normalizedImages.length === 0 && !cleanText) {
+    return {
+      ok: false,
+      code: 'API_ERROR',
+      message: 'A receipt PDF, photo, or invoice text is required.',
+    };
+  }
+
+  const inlineParts = normalizedImages.map((img) => ({
+    inlineData: {
+      mimeType: img.mimeType,
+      data: img.data,
+    },
+  }));
+
+  const systemInstruction = `Expert wholesale liquidation & auction settlement receipt parser (HiBid, B-Stock, Liquidation.com, regional auction houses).
+1. Inspect ALL provided pages/images and text together as ONE pickup invoice or settlement receipt.
+2. If the input is NOT an invoice, receipt, or auction settlement (e.g. blank page, random photo), set "isReceiptOrInvoice": false with brief "rejectionReason" and "lots": [].
+3. Extract:
+   - "supplier": Auction house or vendor name (e.g. "Jimenez Mr Discount #5 LLC").
+   - "auctionTitle": Auction/event title if shown.
+   - "invoiceNumber": Invoice #, Settlement #, or Batch/Receipt #.
+   - "purchaseDate": Auction/invoice date in YYYY-MM-DD format (e.g. "2026-11-05").
+   - "lots": EVERY purchased lot/line item across all pages (lotNumber, title, description, quantity, hammerPrice). NEVER include payment/credit lines like "Receipt", "Global Payments", "Paid", "Receipts Total", or negative amounts like ($664.47) as lots!
+   - Invoice-level totals as positive USD numbers:
+     * "merchandiseSubtotal": Sum of lot hammer/merchandise prices ("Lot Total" / "Subtotal").
+     * "buyersPremiumTotal": "Buyers Premium Total" / auction fees.
+     * "inboundFreightTotal": Shipping / delivery / freight charges (0 if pickup / none).
+     * "taxTotal": Sales tax total (0 if tax-exempt / none).
+     * "otherFeesTotal": Any other non-payment acquisition fees (0 if none).
+     * "settlementTotal": Grand total charged ("Settlement Amount" / "Invoice Total", as positive USD).
+   - If buyer's premium, tax, or freight is explicitly itemized per lot, populate those optional lot fields too; otherwise leave them 0 so the app allocates invoice-level totals cleanly.`;
+
+  const promptParts: unknown[] = [...inlineParts];
+  const metaHint = [
+    input.fileName ? `Source file: "${input.fileName}"` : '',
+    input.pageCount ? `Total pages: ${input.pageCount}` : '',
+    normalizedImages.length > 0 ? `Attached page image(s): ${normalizedImages.length}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  if (cleanText) {
+    promptParts.push(
+      `Parse this wholesale auction settlement receipt / pickup invoice (${metaHint || 'text input'}). Return structured JSON:\n${cleanText.slice(0, 24000)}`
+    );
+  } else {
+    promptParts.push(
+      `Read every scanned page image (${metaHint || 'image input'}) together as a single settlement receipt / pickup invoice. Extract supplier, date, invoice number, all purchased lots, and exact totals.`
+    );
+  }
+
+  const res = await runStructuredGeminiCall<{
+    isReceiptOrInvoice?: boolean;
+    rejectionReason?: string;
+    supplier?: string;
+    auctionTitle?: string;
+    invoiceNumber?: string;
+    purchaseDate?: string;
+    merchandiseSubtotal?: number;
+    buyersPremiumTotal?: number;
+    inboundFreightTotal?: number;
+    taxTotal?: number;
+    otherFeesTotal?: number;
+    settlementTotal?: number;
+    lots?: Array<Record<string, unknown>>;
+  }>(opts, {
+    contents: promptParts,
+    systemInstruction,
+    responseSchema: RECEIPT_DOCUMENT_RESPONSE_SCHEMA,
+    preferredThinking: opts.thinkingLevel || 'LOW',
+  });
+
+  if (!res.ok) return res;
+
+  if (res.data?.isReceiptOrInvoice === false) {
+    return {
+      ok: true,
+      isReceiptOrInvoice: false,
+      rejectionReason:
+        String(res.data.rejectionReason || '').trim() ||
+        'Document did not look like a readable auction receipt or invoice.',
+      modelUsed: res.modelUsed,
+    };
+  }
+
+  const PAYMENT_LINE_RE = /^(receipt|receipts\s+total|payment|global\s+payments|balance|customer\s+balance|paid\s+in\s+full|total|subtotal)$/i;
+  const rawLots = Array.isArray(res.data?.lots) ? res.data.lots : [];
+  const lots: ReceiptLotDraft[] = [];
+
+  for (let i = 0; i < rawLots.length; i++) {
+    const raw = rawLots[i] || {};
+    const lotNumber = String(raw.lotNumber ?? '').trim();
+    const title = String(raw.title ?? '').trim();
+    const description = String(raw.description ?? '').trim();
+    const hammerPrice = sanitizeNonNegativeMoney(raw.hammerPrice);
+
+    if (!title && !lotNumber && hammerPrice <= 0) continue;
+    if (PAYMENT_LINE_RE.test(lotNumber) || PAYMENT_LINE_RE.test(title)) continue;
+
+    lots.push({
+      lotNumber: lotNumber || String(i + 1),
+      title: title || `Lot ${lotNumber || i + 1}`,
+      description: description || undefined,
+      quantity: Math.max(1, Math.round(Number(raw.quantity) || 1)),
+      hammerPrice,
+      buyersPremium: sanitizeNonNegativeMoney(raw.buyersPremium) || undefined,
+      inboundFreight: sanitizeNonNegativeMoney(raw.inboundFreight) || undefined,
+      tax: sanitizeNonNegativeMoney(raw.tax) || undefined,
+      otherFees: sanitizeNonNegativeMoney(raw.otherFees) || undefined,
+    });
+  }
+
+  const lotsHammerSum = Math.round(lots.reduce((s, l) => s + l.hammerPrice, 0) * 100) / 100;
+  const merchandiseSubtotal =
+    sanitizeNonNegativeMoney(res.data?.merchandiseSubtotal) || lotsHammerSum;
+  const buyersPremiumTotal = sanitizeNonNegativeMoney(res.data?.buyersPremiumTotal);
+  const inboundFreightTotal = sanitizeNonNegativeMoney(res.data?.inboundFreightTotal);
+  const taxTotal = sanitizeNonNegativeMoney(res.data?.taxTotal);
+  const otherFeesTotal = sanitizeNonNegativeMoney(res.data?.otherFeesTotal);
+  const computedSum =
+    Math.round(
+      (merchandiseSubtotal +
+        buyersPremiumTotal +
+        inboundFreightTotal +
+        taxTotal +
+        otherFeesTotal) *
+        100
+    ) / 100;
+  const settlementTotal =
+    sanitizeNonNegativeMoney(res.data?.settlementTotal) || computedSum;
+
+  const receipt: ParsedReceiptData = {
+    supplier: String(res.data?.supplier || '').trim() || 'Wholesale Auction / Liquidator',
+    auctionTitle: String(res.data?.auctionTitle || '').trim() || undefined,
+    invoiceNumber: String(res.data?.invoiceNumber || '').trim() || undefined,
+    purchaseDate: normalizeReceiptDateToIso(res.data?.purchaseDate),
+    pageCount: input.pageCount || normalizedImages.length || 1,
+    merchandiseSubtotal,
+    buyersPremiumTotal,
+    inboundFreightTotal,
+    taxTotal,
+    otherFeesTotal,
+    settlementTotal,
+    lots,
+  };
+
+  return {
+    ok: true,
+    isReceiptOrInvoice: true,
+    receipt,
+    modelUsed: res.modelUsed,
+  };
+}
+
+/**
+ * Parses scanned image-based PDF manifests or multi-page pickup invoices directly with Gemini Vision.
+ * By default (`groupAsSinglePallet !== false`), all items across all pages of a single invoice
+ * are grouped into ONE combined pallet entry regardless of page count (e.g. 1 to 10+ pages).
+ */
+export async function analyzeManifestImages(
+  images: ImageInput[],
+  opts: GeminiConfig & { fileName?: string; groupAsSinglePallet?: boolean }
+): Promise<GeminiManifestResult> {
+  const normalizedImages = normalizeImageInputs(images || [], 25);
+  if (normalizedImages.length === 0) {
+    return {
+      ok: false,
+      code: 'API_ERROR',
+      message: 'At least one rendered PDF page image is required.',
+    };
+  }
+
+  const groupAsSingle = opts.groupAsSinglePallet !== false;
+  const systemInstruction = `Expert wholesale pallet manifest & scanned invoice OCR parser.
+1. Inspect ALL provided scanned pages together and extract EVERY real sellable item or lot across every page (ignore page headers/footers, buyer address blocks, payment receipts, and grand total summary lines).
+2. ${
+    groupAsSingle
+      ? 'SINGLE-INVOICE GROUPING RULE: Treat ALL pages of this document as ONE pickup invoice belonging to ONE single pallet (even if it spans 2, 5, or more pages or lists multiple lots). Return ONE combined entry in "pallets" with the full invoice landed total as "palletCost" and tag all items with that same "palletName".'
+      : 'Detect distinct pallet/lot sections and tag each item with its "palletName" and "palletCost".'
+  }
+3. Keep "description" <=8 words and "fleaMarketNotes" <=5 words. Preserve SKU/lot numbers in "sku". Estimate realistic US retail "msrp" if missing; set "resaleValue" = 0.80 * msrp. Map status to 'Active' or 'Damaged' (default 'Active').`;
+
+  // Process up to 6 page images per Gemini call so large multi-page scans stay crisp & reliable
+  const batchSize = 6;
+  const mergedItems: GeminiParsedItem[] = [];
+  const mergedPalletMap = new Map<string, GeminiParsedPallet>();
+  let modelUsed = '';
+
+  for (let start = 0; start < normalizedImages.length; start += batchSize) {
+    const batch = normalizedImages.slice(start, start + batchSize);
+    const inlineParts = batch.map((img) => ({
+      inlineData: {
+        mimeType: img.mimeType,
+        data: img.data,
+      },
+    }));
+
+    const pageLabel = `pages ${start + 1}-${start + batch.length} of ${normalizedImages.length}`;
+    const res = await runStructuredGeminiCall<{
+      items?: Array<Record<string, unknown>>;
+      pallets?: Array<Record<string, unknown>>;
+    }>(opts, {
+      contents: [
+        ...inlineParts,
+        `Extract all manifest/invoice line items and pallet info from ${pageLabel}${opts.fileName ? ` of "${opts.fileName}"` : ''}.`,
+      ],
+      systemInstruction,
+      responseSchema: TEXT_MANIFEST_RESPONSE_SCHEMA,
+      preferredThinking: opts.thinkingLevel || 'LOW',
+    });
+
+    if (!res.ok) return res;
+    modelUsed = res.modelUsed;
+
+    const rawItems = Array.isArray(res.data?.items) ? res.data.items : [];
+    for (const raw of rawItems) {
+      const cleanName = typeof raw?.name === 'string' ? raw.name.trim() : '';
+      if (!cleanName || cleanName.length < 2 || BOGUS_ITEM_NAME_RE.test(cleanName)) {
+        continue;
+      }
+      const normalized = normalizeParsedItem(raw);
+      if (normalized) {
+        mergedItems.push(normalized);
+      }
+    }
+
+    const rawPallets = Array.isArray(res.data?.pallets) ? res.data.pallets : [];
+    for (const p of rawPallets) {
+      const pName = String(p?.palletName || '').trim();
+      if (!pName) continue;
+      const existing = mergedPalletMap.get(pName) || {
+        palletName: pName,
+        palletCost: Number(p?.palletCost) || 0,
+        expectedItemCount: 0,
+      };
+      if (!existing.palletCost && Number(p?.palletCost) > 0) {
+        existing.palletCost = Number(p.palletCost);
+      }
+      existing.expectedItemCount += Number(p?.expectedItemCount) || 0;
+      mergedPalletMap.set(pName, existing);
+    }
+  }
+
+  let finalPallets = Array.from(mergedPalletMap.values());
+  if (groupAsSingle && finalPallets.length > 1) {
+    // Collapse multi-batch or multi-lot headers into ONE invoice pallet when single-invoice mode is active
+    const primaryName =
+      finalPallets[0]?.palletName ||
+      (opts.fileName ? opts.fileName.replace(/\.pdf$/i, '') : 'Scanned Invoice Pallet');
+    const maxOrSumCost = Math.max(
+      ...finalPallets.map((p) => p.palletCost || 0),
+      0
+    );
+    const totalExpected = mergedItems.reduce((s, it) => s + it.quantity, 0);
+    finalPallets = [
+      {
+        palletName: primaryName,
+        palletCost: maxOrSumCost,
+        expectedItemCount: totalExpected,
+      },
+    ];
+    for (const it of mergedItems) {
+      it.palletName = primaryName;
+      if (maxOrSumCost > 0) it.palletCost = maxOrSumCost;
+    }
+  } else if (groupAsSingle && finalPallets.length === 0 && mergedItems.length > 0) {
+    const fallbackName = opts.fileName
+      ? opts.fileName.replace(/\.pdf$/i, '')
+      : 'Scanned Invoice Pallet';
+    finalPallets = [
+      {
+        palletName: fallbackName,
+        palletCost: 0,
+        expectedItemCount: mergedItems.reduce((s, it) => s + it.quantity, 0),
+      },
+    ];
+  }
+
+  return {
+    ok: true,
+    hasValidInventory: mergedItems.length > 0,
+    items: mergedItems,
+    pallets: finalPallets,
+    modelUsed,
   };
 }

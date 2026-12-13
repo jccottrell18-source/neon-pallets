@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
+  analyzeManifestImages,
   analyzeManifestText,
   analyzeProductImage,
+  analyzeReceiptDocument,
   generateMarketplaceListings,
   lookupBarcodeWithGemini,
   matchSalesWithAi,
@@ -419,6 +421,134 @@ describe('geminiService', () => {
     expect(barcodeRes.ok).toBe(false);
     if (!barcodeRes.ok) {
       expect(barcodeRes.code).toBe('API_ERROR');
+    }
+  });
+
+  it('analyzeReceiptDocument parses scanned image-based settlement receipts, filters payment rows, and handles missing API keys', async () => {
+    const missingKey = await analyzeReceiptDocument(
+      { images: [{ base64Data: 'AAAA', mimeType: 'image/jpeg' }] },
+      { apiKey: '' }
+    );
+    expect(missingKey.ok).toBe(false);
+    if (!missingKey.ok) expect(missingKey.code).toBe('MISSING_API_KEY');
+
+    const mock = makeMockClient(async () => ({
+      text: JSON.stringify({
+        isReceiptOrInvoice: true,
+        supplier: 'Jimenez Mr Discount #5 LLC',
+        auctionTitle: 'Reseller Pallet & Gaylord Auction',
+        invoiceNumber: '186880-6301593',
+        purchaseDate: '11/5/2026',
+        merchandiseSubtotal: 540,
+        buyersPremiumTotal: 81,
+        inboundFreightTotal: 0,
+        taxTotal: 43.47,
+        otherFeesTotal: 0,
+        settlementTotal: 664.47,
+        lots: [
+          {
+            lotNumber: '10',
+            title: '1 pallet of Mixed (Murray Ryobi lawn mower-Dewalt washer)',
+            quantity: 1,
+            hammerPrice: 300,
+          },
+          {
+            lotNumber: '21',
+            title: '1 pallet of Mixed (3 RYOBI, 3 Murray mowers, 1 Mr. Heater)',
+            quantity: 1,
+            hammerPrice: 240,
+          },
+          {
+            lotNumber: 'Receipt',
+            title: 'Global Payments',
+            quantity: 1,
+            hammerPrice: 664.47,
+          },
+        ],
+      }),
+    }));
+
+    const res = await analyzeReceiptDocument(
+      {
+        images: [{ base64Data: 'AAAA', mimeType: 'image/jpeg' }],
+        fileName: '2026-11-05_Jimenez_Lots_10_and_21.pdf',
+        pageCount: 1,
+      },
+      {
+        apiKey: 'test-key',
+        isOnline: () => true,
+        clientFactory: mock.clientFactory,
+      }
+    );
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.isReceiptOrInvoice).toBe(true);
+      expect(res.receipt?.supplier).toBe('Jimenez Mr Discount #5 LLC');
+      expect(res.receipt?.purchaseDate).toBe('2026-11-05');
+      expect(res.receipt?.lots).toHaveLength(2);
+      expect(res.receipt?.merchandiseSubtotal).toBe(540);
+      expect(res.receipt?.buyersPremiumTotal).toBe(81);
+      expect(res.receipt?.taxTotal).toBe(43.47);
+      expect(res.receipt?.settlementTotal).toBe(664.47);
+    }
+
+    const cfg = mock.calls[0].config!;
+    expect(cfg.responseMimeType).toBe('application/json');
+    expect(cfg.responseSchema).toBeDefined();
+    expect(cfg).not.toHaveProperty('temperature');
+  });
+
+  it('analyzeManifestImages collapses multi-page (5+ page) scanned invoices into ONE pallet by default', async () => {
+    let callIdx = 0;
+    const mock = makeMockClient(async () => {
+      callIdx += 1;
+      return {
+        text: JSON.stringify({
+          items: [
+            {
+              name: `Milwaukee Tool Batch ${callIdx}`,
+              sku: `MW-${callIdx}`,
+              msrp: 199,
+              resaleValue: 159,
+              quantity: 1,
+              palletName: `Invoice Page Group ${callIdx}`,
+              palletCost: 664.47,
+            },
+          ],
+          pallets: [
+            {
+              palletName: `Invoice Page Group ${callIdx}`,
+              palletCost: 664.47,
+              expectedItemCount: 1,
+            },
+          ],
+        }),
+      };
+    });
+
+    // 7 scanned pages -> triggers 2 Gemini image batches (6 + 1), still grouped into ONE pallet!
+    const pages = Array.from({ length: 7 }, () => ({
+      base64Data: 'AAAA',
+      mimeType: 'image/jpeg',
+    }));
+
+    const res = await analyzeManifestImages(pages, {
+      apiKey: 'test-key',
+      fileName: '5page-pickup-invoice.pdf',
+      groupAsSinglePallet: true,
+      isOnline: () => true,
+      clientFactory: mock.clientFactory,
+    });
+
+    expect(mock.calls).toHaveLength(2);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.items).toHaveLength(2);
+      expect(res.pallets).toHaveLength(1);
+      expect(res.pallets[0].palletCost).toBe(664.47);
+      expect(res.items[0].palletName).toBe(res.pallets[0].palletName);
+      expect(res.items[1].palletName).toBe(res.pallets[0].palletName);
     }
   });
 });

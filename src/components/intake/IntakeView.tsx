@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   Barcode,
   Camera,
@@ -29,10 +28,12 @@ import {
   type CameraSession,
 } from '../../services/cameraService';
 import {
+  analyzeManifestImages,
   analyzeManifestText,
   analyzeProductImage,
   type GeminiParsedItem,
 } from '../../services/geminiService';
+import { extractPdfTextAndPages } from '../../utils/pdfDocumentHelper';
 import { lookupBarcodeProduct } from '../../services/upcLookupService';
 import { useInventory } from '../../state/InventoryContext';
 import type { IntakeArchiveMeta, Pallet, PalletItem } from '../../types';
@@ -306,6 +307,15 @@ export default function IntakeView({
             imageUrl: '',
             fleaMarketNotes: it.fleaMarketNotes,
           }));
+          if (targetPalletId === '__NEW__' && aiRes.pallets.length > 0) {
+            const firstPallet = aiRes.pallets[0];
+            if (!newPalletName.trim() && firstPallet.palletName) {
+              setNewPalletName(firstPallet.palletName);
+            }
+            if (!newPalletCost.trim() && firstPallet.palletCost > 0) {
+              setNewPalletCost(String(firstPallet.palletCost));
+            }
+          }
           stageIncomingItems(mapped, `Gemini AI (${aiRes.modelUsed})`);
           return;
         }
@@ -341,25 +351,81 @@ export default function IntakeView({
           setManifestText(csv);
           setNotice({ tone: 'info', text: `Loaded "${file.name}". Click Parse Manifest to stage items.` });
         }
-      } else if (lower.endsWith('.pdf')) {
-        const pdfjs = await import('pdfjs-dist');
-        pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-        const buf = await file.arrayBuffer();
-        const pdf = await pdfjs.getDocument({ data: buf }).promise;
-        const pages: string[] = [];
-        for (let p = 1; p <= Math.min(pdf.numPages, 25); p++) {
-          const page = await pdf.getPage(p);
-          const content = await page.getTextContent();
-          const lineText = content.items
-            .map((item) => ('str' in item ? item.str : ''))
-            .join(' ');
-          pages.push(lineText);
-        }
-        setManifestText(pages.join('\n'));
-        setNotice({
-          tone: 'info',
-          text: `Extracted ${pdf.numPages} page(s) from "${file.name}". Click Parse Manifest to stage items.`,
+      } else if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
+        const extracted = await extractPdfTextAndPages(file, {
+          maxTextPages: 25,
+          maxImagePages: 10,
         });
+        if (!extracted.isScannedImagePdf && extracted.extractedText.trim()) {
+          setManifestText(extracted.extractedText);
+          setNotice({
+            tone: 'info',
+            text: `Extracted text from ${extracted.pageCount} page(s) of "${file.name}". Click Parse Manifest to stage items (grouped into 1 pallet for this invoice).`,
+          });
+        } else if (extracted.pageImages.length > 0) {
+          setNotice({
+            tone: 'info',
+            text: `Detected scanned image PDF (${extracted.pageCount} page(s)). Analyzing ${extracted.pageImages.length} page(s) with Gemini Vision...`,
+          });
+          const aiRes = await analyzeManifestImages(
+            extracted.pageImages.map((p) => ({
+              base64Data: p.base64Data,
+              mimeType: p.mimeType,
+            })),
+            {
+              apiKey: settings.geminiApiKey,
+              model: settings.geminiModel,
+              fileName: file.name,
+              groupAsSinglePallet: true,
+            }
+          );
+          if (!aiRes.ok) {
+            setNotice({
+              tone: 'error',
+              text: `Scanned PDF detected (${extracted.pageCount} page(s)), but Gemini Vision failed: ${aiRes.message}`,
+            });
+            return;
+          }
+          if (aiRes.items.length === 0) {
+            setNotice({
+              tone: 'error',
+              text: `No manifest line items were found in scanned PDF "${file.name}". Tip: for auction settlement receipts with lot totals, use Dashboard -> Buy / Add Pallet -> Scan Receipt / PDF (AI).`,
+            });
+            return;
+          }
+          const mapped: StagedItem[] = aiRes.items.map((it, idx) => ({
+            id: `stg-pdf-${Date.now()}-${idx}`,
+            name: it.name,
+            sku: it.sku || it.modelNumber || `PDF-${idx + 1}`,
+            modelNumber: it.modelNumber,
+            description: it.description,
+            msrp: it.msrp,
+            resaleValue: Number(((it.msrp || 0) * (msrpPct / 100)).toFixed(2)) || it.resaleValue,
+            quantity: it.quantity,
+            status: it.status,
+            condition: it.condition || (it.status === 'Damaged' ? 'Damaged' : 'New'),
+            imageUrl: '',
+            fleaMarketNotes: it.fleaMarketNotes,
+          }));
+          if (targetPalletId === '__NEW__' && aiRes.pallets.length > 0) {
+            const firstPallet = aiRes.pallets[0];
+            if (!newPalletName.trim() && firstPallet.palletName) {
+              setNewPalletName(firstPallet.palletName);
+            }
+            if (!newPalletCost.trim() && firstPallet.palletCost > 0) {
+              setNewPalletCost(String(firstPallet.palletCost));
+            }
+          }
+          stageIncomingItems(
+            mapped,
+            `Scanned PDF (${extracted.pageImages.length}/${extracted.pageCount} pages, ${aiRes.modelUsed})`
+          );
+        } else {
+          setNotice({
+            tone: 'error',
+            text: `Could not extract text or page images from "${file.name}".`,
+          });
+        }
       } else if (file.type.startsWith('image/')) {
         await handleAnalyzeToolPhotos([file]);
       } else {
