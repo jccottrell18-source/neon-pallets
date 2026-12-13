@@ -1,5 +1,29 @@
 import type { jsPDF as JsPDFType } from 'jspdf';
 import QRCode from 'qrcode';
+import { normalizeBoothNumber, parseBoothKey } from './storeDirectory';
+
+/**
+ * Formats the black header banner printed at the top of QR price tags.
+ * Defaults to universal numeric booth only (e.g. "BOOTH #713") with NO location suffix
+ * so tagged items can transfer freely across locations (Crawfordsville, Lafayette, etc.)
+ * without re-printing tags.
+ */
+export function formatTagBoothBanner(options: {
+  itemBooth?: string | null;
+  fallbackBooth?: string | null;
+  includeLocationCode?: boolean;
+}): string {
+  const normItem = normalizeBoothNumber(options.itemBooth);
+  const normFallback = normalizeBoothNumber(options.fallbackBooth) || '713';
+  const source = normItem || normFallback;
+  const parsed = parseBoothKey(source);
+  const baseBooth = parsed.numericBooth || source || '713';
+
+  if (options.includeLocationCode && normItem && parsed.locationCode) {
+    return `BOOTH #${baseBooth} · ${parsed.locationCode}`;
+  }
+  return `BOOTH #${baseBooth}`;
+}
 
 export type LabelSizePreset = '3x2' | '2x3' | '2.25x1.25' | '4x6';
 
@@ -174,7 +198,7 @@ function drawThermalLabelPage(
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(isCompact ? 9.5 : isLarge ? 20 : 13.5);
-  doc.text((entry.boothText || 'BOOTH #713-CRA').toUpperCase(), cx + 0.06, headerY + headerH * 0.68);
+  doc.text((entry.boothText || 'BOOTH #713').toUpperCase(), cx + 0.06, headerY + headerH * 0.68);
 
   const rightBadgeText = (entry.tagIndex || entry.brand || '').trim().toUpperCase();
   if (rightBadgeText) {

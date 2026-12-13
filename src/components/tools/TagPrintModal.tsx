@@ -20,25 +20,22 @@ import { extractItemBrand, isItemDamaged, UNBRANDED_LABEL } from '../../utils/br
 import {
   buildAuditQrPayload,
   downloadLabelsPdf,
+  formatTagBoothBanner,
   LABEL_SIZE_PRESETS,
   type LabelSizePreset,
   type PdfLabelEntry,
 } from '../../utils/labelPdfExporter';
-import { normalizeBoothNumber, parseBoothKey } from '../../utils/storeDirectory';
+import {
+  isItemInBoothScope,
+  normalizeBoothNumber,
+  parseBoothKey,
+} from '../../utils/storeDirectory';
 
 interface TagPrintModalProps {
   isOpen: boolean;
   initialFilter?: 'active' | 'unprinted' | 'recent' | 'all';
   initialSelectedIds?: string[];
   onClose: () => void;
-}
-
-function formatBoothBanner(itemBooth?: string, fallbackBooth?: string): string {
-  const raw = normalizeBoothNumber(itemBooth) || normalizeBoothNumber(fallbackBooth) || '713-CRA';
-  const parsed = parseBoothKey(raw);
-  return parsed.locationCode
-    ? `BOOTH #${parsed.numericBooth} · ${parsed.locationCode}`
-    : `BOOTH #${raw}`;
 }
 
 export default function TagPrintModal({
@@ -60,12 +57,14 @@ export default function TagPrintModal({
     initialFilter
   );
   const [palletFilter, setPalletFilter] = useState<string>('ALL');
+  const [boothFilter, setBoothFilter] = useState<string>('ALL');
   const [selectedBrand, setSelectedBrand] = useState<string>('ALL');
   const [excludeDamaged, setExcludeDamaged] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [defaultBooth, setDefaultBooth] = useState<string>(
-    settings.preferredBoothNumber || '713-CRA'
+  const [universalBoothNumber, setUniversalBoothNumber] = useState<string>(
+    () => parseBoothKey(settings.preferredBoothNumber || '713').numericBooth || '713'
   );
+  const [includeLocationOnTag, setIncludeLocationOnTag] = useState<boolean>(false);
   const [expandMultiQty, setExpandMultiQty] = useState<boolean>(true);
   const [includeBrandDividers, setIncludeBrandDividers] = useState<boolean>(false);
   const [prefixSku, setPrefixSku] = useState<boolean>(false);
@@ -130,6 +129,11 @@ export default function TagPrintModal({
       .filter((it) => {
         if (excludeDamaged && isItemDamaged(it)) return false;
         if (palletFilter !== 'ALL' && it.palletId !== palletFilter) return false;
+        if (boothFilter === '__UNASSIGNED__') {
+          if (normalizeBoothNumber(it.boothNumber)) return false;
+        } else if (boothFilter !== 'ALL') {
+          if (!isItemInBoothScope(it.boothNumber, boothFilter)) return false;
+        }
         if (quickFilter === 'active' && it.status !== 'Active') return false;
         if (quickFilter === 'unprinted' && (it.status !== 'Active' || Boolean(it.tagPrintedAt)))
           return false;
@@ -145,7 +149,7 @@ export default function TagPrintModal({
         return true;
       })
       .sort((a, b) => extractItemBrand(a).localeCompare(extractItemBrand(b)));
-  }, [items, excludeDamaged, palletFilter, quickFilter, selectedBrand, searchQuery]);
+  }, [items, excludeDamaged, palletFilter, boothFilter, quickFilter, selectedBrand, searchQuery]);
 
   const getCopies = (it: PalletItem) => {
     if (copyOverrides[it.id] !== undefined) return Math.max(1, copyOverrides[it.id]);
@@ -164,7 +168,12 @@ export default function TagPrintModal({
     [queuedItems, copyOverrides, expandMultiQty]
   );
 
-  const previewItem = queuedItems[0] || filteredItems[0] || null;
+  const filteredIdSet = useMemo(() => new Set(filteredItems.map((i) => i.id)), [filteredItems]);
+  const previewItem =
+    queuedItems.find((i) => filteredIdSet.has(i.id)) ||
+    filteredItems[0] ||
+    queuedItems[0] ||
+    null;
   const previewCopies = previewItem ? getCopies(previewItem) : 1;
 
   useEffect(() => {
@@ -210,7 +219,11 @@ export default function TagPrintModal({
           itemId: item.id,
           unitNumber: copies > 1 ? u : undefined,
           brand,
-          boothText: formatBoothBanner(item.boothNumber, defaultBooth),
+          boothText: formatTagBoothBanner({
+            itemBooth: item.boothNumber,
+            fallbackBooth: universalBoothNumber,
+            includeLocationCode: includeLocationOnTag,
+          }),
           tagIndex: copies > 1 ? `${u} of ${copies}` : brand,
           descToDisplay,
           fleaMarketNotes: item.fleaMarketNotes,
@@ -417,21 +430,30 @@ export default function TagPrintModal({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800 min-w-0">
-                <label className="flex items-center gap-2 text-slate-300 min-w-0">
+                <div className="flex items-center gap-2 text-slate-300 min-w-0">
                   <Store className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
-                  <select
-                    aria-label="Fallback Booth Banner"
-                    value={defaultBooth}
-                    onChange={(e) => setDefaultBooth(e.target.value)}
-                    className="flex-1 min-w-0 w-full max-w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
-                  >
-                    {stores.map((s) => (
-                      <option key={s.boothNumber} value={s.boothNumber}>
-                        {s.boothNumber} — {s.storeName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                  <label htmlFor="tag-universal-booth" className="text-[11px] font-semibold shrink-0">
+                    Tag Booth #:
+                  </label>
+                  <input
+                    id="tag-universal-booth"
+                    aria-label="Universal Tag Booth Number"
+                    type="text"
+                    value={universalBoothNumber}
+                    onChange={(e) => setUniversalBoothNumber(e.target.value)}
+                    placeholder="713"
+                    className="w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white text-xs"
+                  />
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer truncate">
+                    <input
+                      type="checkbox"
+                      checked={includeLocationOnTag}
+                      onChange={(e) => setIncludeLocationOnTag(e.target.checked)}
+                      className="accent-cyan-400"
+                    />
+                    <span className="truncate">Show Location (CRA/LAF)</span>
+                  </label>
+                </div>
 
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
@@ -503,7 +525,7 @@ export default function TagPrintModal({
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 min-w-0">
                 <div className="relative min-w-0">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
                   <input
@@ -514,6 +536,20 @@ export default function TagPrintModal({
                     className="w-full min-w-0 pl-8 pr-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
                   />
                 </div>
+                <select
+                  aria-label="Filter by booth"
+                  value={boothFilter}
+                  onChange={(e) => setBoothFilter(e.target.value)}
+                  className="min-w-0 w-full max-w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                >
+                  <option value="ALL">All Booths &amp; Backstock</option>
+                  <option value="__UNASSIGNED__">Unassigned Backstock</option>
+                  {stores.map((s) => (
+                    <option key={s.boothNumber} value={s.boothNumber}>
+                      {s.boothNumber} — {s.storeName}
+                    </option>
+                  ))}
+                </select>
                 <select
                   aria-label="Filter by pallet"
                   value={palletFilter}
@@ -600,6 +636,15 @@ export default function TagPrintModal({
                             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
                               {brand}
                             </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                                normalizeBoothNumber(it.boothNumber)
+                                  ? 'bg-cyan-500/15 text-cyan-300'
+                                  : 'bg-slate-800/90 text-slate-400'
+                              }`}
+                            >
+                              {normalizeBoothNumber(it.boothNumber) || 'Backstock'}
+                            </span>
                             {!it.tagPrintedAt && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
                                 Needs QR
@@ -657,7 +702,11 @@ export default function TagPrintModal({
                 <div className="w-full max-w-[336px] bg-white text-black border-2 border-black p-2.5 shadow-xl space-y-1.5">
                   <div className="bg-black text-white px-2 py-1 text-xs font-black flex justify-between items-center gap-1 min-w-0">
                     <span className="truncate min-w-0">
-                      {formatBoothBanner(previewItem.boothNumber, defaultBooth)}
+                      {formatTagBoothBanner({
+                        itemBooth: previewItem.boothNumber,
+                        fallbackBooth: universalBoothNumber,
+                        includeLocationCode: includeLocationOnTag,
+                      })}
                     </span>
                     <span className="bg-white text-black px-1.5 py-0.5 text-[10px] font-mono shrink-0">
                       {previewCopies > 1

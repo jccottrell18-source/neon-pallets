@@ -4,9 +4,12 @@ import {
   Camera,
   Check,
   Copy,
+  ExternalLink,
+  Flashlight,
   ImagePlus,
   Loader2,
   Plus,
+  QrCode,
   Search,
   Sparkles,
   Upload,
@@ -15,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   captureVideoFrameAsJpeg,
+  setStreamTorch,
   startRearCamera,
   stopMediaStream,
   type CameraSession,
@@ -26,13 +30,23 @@ import {
 import { lookupBarcodeProduct } from '../../services/upcLookupService';
 import { useInventory } from '../../state/InventoryContext';
 import type { PalletItem } from '../../types';
+import { decodeBarcodeFromVideoFrame } from '../../utils/barcodeDecoder';
 import { calculateSingleItemWeightedCost, getPalletLandedCost } from '../../utils/costCalculator';
 import {
   appendImageUrlToField,
   compressFileForIntakeSinglePass,
   getRenderableImageSrc,
 } from '../../utils/imageUtils';
-import { formatBoothOptionLabel, normalizeBoothNumber } from '../../utils/storeDirectory';
+import {
+  decodeQrFromVideoFrame,
+  enableContinuousCameraFocus,
+  findMatchingInventoryItem,
+} from '../../utils/qrParser';
+import {
+  formatBoothOptionLabel,
+  formatBoothShortLabel,
+  normalizeBoothNumber,
+} from '../../utils/storeDirectory';
 
 export interface LookupViewProps {
   onOpenItem: (item: PalletItem) => void;
@@ -55,14 +69,18 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
     useInventory();
 
   const [lookupResult, setLookupResult] = useState<LookupResultState | null>(null);
+  const [exactMatchedItem, setExactMatchedItem] = useState<PalletItem | null>(null);
   const [barcodeQuery, setBarcodeQuery] = useState('');
   const [isBusy, setIsBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
 
-  // Camera state
+  // Camera state ('photo' = Gemini Vision tool photo, 'qr' = live QR / 1D barcode scanner)
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraMode, setCameraMode] = useState<'photo' | 'qr'>('photo');
+  const [torchOn, setTorchOn] = useState(false);
   const [cameraSession, setCameraSession] = useState<CameraSession | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sessionRef = useRef<CameraSession | null>(null);
   sessionRef.current = cameraSession;
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -85,6 +103,7 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
     sessionRef.current = null;
     setCameraSession(null);
     setCameraActive(false);
+    setTorchOn(false);
   }, []);
 
   useEffect(() => {
@@ -93,13 +112,20 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
     };
   }, []);
 
-  const startCamera = async () => {
+  const startCamera = async (mode: 'photo' | 'qr' = 'photo') => {
     setNotice(null);
+    setCameraMode(mode);
+    if (sessionRef.current) {
+      // Reuse active camera stream and just switch mode
+      setCameraActive(true);
+      return;
+    }
     const res = await startRearCamera(1);
     if (!res.ok) {
       setNotice({ tone: 'error', text: res.message });
       return;
     }
+    void enableContinuousCameraFocus(res.session.stream);
     sessionRef.current = res.session;
     setCameraSession(res.session);
     setCameraActive(true);
@@ -152,6 +178,7 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
     setIsBusy(true);
     setNotice(null);
     setSavedFlag(false);
+    setExactMatchedItem(null);
     try {
       const res = await analyzeProductImage(
         [{ base64Data, mimeType }],
@@ -210,50 +237,123 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
     await applyAnalyzedFrame(frame.base64, frame.mimeType, frame.dataUrl);
   };
 
+  const performCodeLookup = useCallback(
+    async (rawCode: string) => {
+      const code = rawCode.trim();
+      if (!code) return;
+      setBarcodeQuery(code);
+      setIsBusy(true);
+      setNotice(null);
+      setSavedFlag(false);
+      setExactMatchedItem(null);
+
+      try {
+        // 1. Check existing Neon Pallets inventory first (offline QR tag `ID|SKU|U` or exact SKU/model match)
+        const { item: existingMatch } = findMatchingInventoryItem(code, items);
+        if (existingMatch) {
+          const boothNorm = normalizeBoothNumber(existingMatch.boothNumber);
+          const boothLabel = boothNorm
+            ? formatBoothShortLabel(boothNorm, stores)
+            : 'Unassigned Backstock';
+          setExactMatchedItem(existingMatch);
+          setLookupResult({
+            name: existingMatch.name,
+            sku: existingMatch.sku,
+            modelNumber: existingMatch.modelNumber,
+            description: existingMatch.description || '',
+            msrp: existingMatch.msrp || 0,
+            resaleValue: existingMatch.resaleValue || 0,
+            fleaMarketNotes: existingMatch.fleaMarketNotes || '',
+            condition: existingMatch.condition || 'New',
+            imageUrl: existingMatch.imageUrl || '',
+          });
+          setFbCopy(existingMatch.facebookListing || '');
+          setEbayCopy(existingMatch.ebayListing || '');
+          setNotice({
+            tone: 'info',
+            text: `Matched existing inventory: "${existingMatch.name}" (${boothLabel} · ${existingMatch.status}).`,
+          });
+          return;
+        }
+
+        // 2. Otherwise run new-item retail UPC / Gemini AI lookup
+        const res = await lookupBarcodeProduct(code, items, {
+          apiKey: settings.geminiApiKey,
+          model: settings.geminiModel,
+        });
+        if (!res.found) {
+          setNotice({
+            tone: 'error',
+            text: res.reason || 'No match found. Try taking a photo or entering details manually.',
+          });
+          setLookupResult({
+            name: `Item (${code})`,
+            sku: code,
+            description: '',
+            msrp: 0,
+            resaleValue: 0,
+            fleaMarketNotes: `UPC ${code}`,
+            condition: 'New',
+            imageUrl: '',
+          });
+          return;
+        }
+        setLookupResult({
+          name: res.name || `Item (${code})`,
+          sku: res.sku || code,
+          modelNumber: res.modelNumber,
+          description: res.description || '',
+          msrp: res.msrp || 0,
+          resaleValue: res.resaleValue || 0,
+          fleaMarketNotes: res.fleaMarketNotes || '',
+          condition: 'New',
+          imageUrl: res.imageUrl || '',
+        });
+        setFbCopy('');
+        setEbayCopy('');
+        setNotice({ tone: 'info', text: `Matched via ${res.source}.` });
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [items, stores, settings.geminiApiKey, settings.geminiModel]
+  );
+
+  // Live QR + 1D Barcode scanning loop when camera is open in 'qr' mode
+  useEffect(() => {
+    if (!cameraActive || cameraMode !== 'qr') return;
+    let cancelled = false;
+    let decoding = false;
+
+    const timer = setInterval(async () => {
+      if (cancelled || decoding || !videoRef.current || !qrCanvasRef.current) return;
+      decoding = true;
+      try {
+        const qrRaw = await decodeQrFromVideoFrame(videoRef.current, qrCanvasRef.current);
+        if (qrRaw && !cancelled) {
+          stopCamera();
+          void performCodeLookup(qrRaw);
+          return;
+        }
+        const barcode = await decodeBarcodeFromVideoFrame(videoRef.current, qrCanvasRef.current);
+        if (barcode?.rawValue && !cancelled) {
+          stopCamera();
+          void performCodeLookup(barcode.rawValue);
+        }
+      } finally {
+        decoding = false;
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [cameraActive, cameraMode, stopCamera, performCodeLookup]);
+
   const handleBarcodeSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    const code = barcodeQuery.trim();
-    if (!code) return;
-    setIsBusy(true);
-    setNotice(null);
-    setSavedFlag(false);
-    try {
-      const res = await lookupBarcodeProduct(code, items, {
-        apiKey: settings.geminiApiKey,
-        model: settings.geminiModel,
-      });
-      if (!res.found) {
-        setNotice({
-          tone: 'error',
-          text: res.reason || 'No match found. Try taking a photo or entering details manually.',
-        });
-        setLookupResult({
-          name: `Item (${code})`,
-          sku: code,
-          description: '',
-          msrp: 0,
-          resaleValue: 0,
-          fleaMarketNotes: `UPC ${code}`,
-          condition: 'New',
-          imageUrl: '',
-        });
-        return;
-      }
-      setLookupResult({
-        name: res.name || `Item (${code})`,
-        sku: res.sku || code,
-        modelNumber: res.modelNumber,
-        description: res.description || '',
-        msrp: res.msrp || 0,
-        resaleValue: res.resaleValue || 0,
-        fleaMarketNotes: res.fleaMarketNotes || '',
-        condition: 'New',
-        imageUrl: res.imageUrl || '',
-      });
-      setNotice({ tone: 'info', text: `Matched via ${res.source}.` });
-    } finally {
-      setIsBusy(false);
-    }
+    await performCodeLookup(barcodeQuery);
   };
 
   const handleGenerateCopy = async () => {
@@ -351,10 +451,10 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h1 className="text-xl sm:text-2xl font-extrabold text-white">
-              AI Item Lookup &amp; Copywriter
+              AI Item Lookup &amp; QR Scanner
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Snap a bare tool or retail box for instant MSRP valuation, inventory matching, and FB/eBay copy.
+              Works for both existing stock (scan your Neon Pallets QR tags) and new items (snap a photo or scan retail UPC barcodes).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -370,6 +470,17 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
             />
             <button
               type="button"
+              onClick={() => void startCamera('qr')}
+              className={`px-3.5 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
+                cameraActive && cameraMode === 'qr'
+                  ? 'bg-lime-400 text-slate-950'
+                  : 'bg-lime-400/15 hover:bg-lime-400/25 text-lime-300 border border-lime-400/40'
+              }`}
+            >
+              <QrCode size={15} /> Scan QR / Barcode
+            </button>
+            <button
+              type="button"
               onClick={() => uploadInputRef.current?.click()}
               className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
             >
@@ -378,10 +489,10 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
             {!cameraActive ? (
               <button
                 type="button"
-                onClick={() => void startCamera()}
+                onClick={() => void startCamera('photo')}
                 className="px-3.5 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Video size={15} /> Open Camera
+                <Video size={15} /> Photo AI Camera
               </button>
             ) : (
               <button
@@ -399,11 +510,11 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
           <div className="relative flex-1">
             <Barcode size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
-              aria-label="Lookup barcode or SKU"
+              aria-label="Lookup QR code, barcode, or SKU"
               type="text"
               value={barcodeQuery}
               onChange={(e) => setBarcodeQuery(e.target.value)}
-              placeholder="Or enter UPC / SKU / Model # to look up..."
+              placeholder="Scan QR tag or enter UPC / SKU / Model #..."
               className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-sm font-mono text-white outline-none focus:border-cyan-400"
             />
           </div>
@@ -420,20 +531,90 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
         {cameraActive && (
           <div className="relative rounded-2xl overflow-hidden bg-black border border-cyan-400/30 max-h-[340px]">
             <video ref={videoRef} playsInline muted className="w-full max-h-[340px] object-cover" />
-            <div className="absolute bottom-3 inset-x-3 flex justify-center">
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => void handleSnapLiveCamera()}
-                className="px-5 py-2.5 rounded-xl bg-lime-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-2 shadow-xl cursor-pointer"
-              >
-                {isBusy ? <Loader2 size={15} className="animate-spin" /> : <Camera size={15} />}
-                <span>Capture &amp; Identify Item</span>
-              </button>
+            <canvas ref={qrCanvasRef} className="hidden" />
+            <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between gap-2">
+              <span className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-700 text-[11px] font-semibold text-cyan-200">
+                {cameraMode === 'qr'
+                  ? 'Live QR & Barcode Scanner — point at tag or UPC'
+                  : 'Photo AI Mode — frame item & capture'}
+              </span>
+              {cameraSession?.supportsTorch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !torchOn;
+                    setTorchOn(next);
+                    void setStreamTorch(cameraSession.stream, next);
+                  }}
+                  aria-label="Toggle flashlight"
+                  className="p-2 rounded-lg bg-slate-950/80 border border-slate-700 text-amber-300 cursor-pointer"
+                >
+                  <Flashlight size={15} />
+                </button>
+              )}
+            </div>
+            <div className="absolute bottom-3 inset-x-3 flex justify-center gap-2">
+              {cameraMode === 'photo' ? (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleSnapLiveCamera()}
+                  className="px-5 py-2.5 rounded-xl bg-lime-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-2 shadow-xl cursor-pointer"
+                >
+                  {isBusy ? <Loader2 size={15} className="animate-spin" /> : <Camera size={15} />}
+                  <span>Capture &amp; Identify Item</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCameraMode('photo')}
+                  className="px-4 py-2 rounded-xl bg-slate-950/85 border border-cyan-400/40 text-cyan-200 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Camera size={14} />
+                  <span>Switch to Photo AI</span>
+                </button>
+              )}
             </div>
           </div>
         )}
       </section>
+
+      {exactMatchedItem && (
+        <section className="rounded-2xl border border-lime-400/40 bg-lime-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="text-[11px] font-mono font-bold uppercase tracking-wider text-lime-300 flex items-center gap-1.5">
+              <QrCode size={13} aria-hidden="true" />
+              <span>Exact Existing Inventory Match</span>
+            </div>
+            <div className="text-sm sm:text-base font-extrabold text-white truncate">
+              {exactMatchedItem.name}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-300">
+              <span>SKU: {exactMatchedItem.sku}</span>
+              <span>·</span>
+              <span>
+                {normalizeBoothNumber(exactMatchedItem.boothNumber)
+                  ? formatBoothShortLabel(exactMatchedItem.boothNumber, stores)
+                  : 'Unassigned Backstock'}
+              </span>
+              <span>·</span>
+              <span>{exactMatchedItem.status}</span>
+              <span>·</span>
+              <span className="text-lime-300 font-bold">
+                Ask ${Number(exactMatchedItem.resaleValue || 0).toFixed(2)}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenItem(exactMatchedItem)}
+            className="px-4 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <ExternalLink size={14} aria-hidden="true" />
+            <span>Open Item Details</span>
+          </button>
+        </section>
+      )}
 
       {notice && (
         <div

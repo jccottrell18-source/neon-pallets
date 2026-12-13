@@ -6,6 +6,7 @@ import {
 } from '../../src/utils/barcodeDecoder';
 import {
   buildAuditQrPayload,
+  formatTagBoothBanner,
   generateLabelsPdf,
   LABEL_SIZE_PRESETS,
 } from '../../src/utils/labelPdfExporter';
@@ -122,6 +123,24 @@ describe('labelPdfExporter', () => {
     const payload = buildAuditQrPayload('2953-20', 'itm-101', 2);
     expect(payload).toBe('ID:itm-101|SKU:2953-20|U:2');
     expect(payload).not.toMatch(/^https?:/i);
+  });
+
+  it('formats tag booth banner as universal BOOTH #713 without location code by default', () => {
+    expect(formatTagBoothBanner({ itemBooth: '' })).toBe('BOOTH #713');
+    expect(formatTagBoothBanner({ itemBooth: '713-CRA' })).toBe('BOOTH #713');
+    expect(formatTagBoothBanner({ itemBooth: '713-LAF' })).toBe('BOOTH #713');
+    expect(formatTagBoothBanner({ itemBooth: '825-IND' })).toBe('BOOTH #825');
+    // Optional location code only prints when item actually has an assigned location (never stamps CRA on backstock)
+    expect(
+      formatTagBoothBanner({ itemBooth: '713-LAF', includeLocationCode: true })
+    ).toBe('BOOTH #713 · LAF');
+    expect(
+      formatTagBoothBanner({
+        itemBooth: '',
+        fallbackBooth: '713-CRA',
+        includeLocationCode: true,
+      })
+    ).toBe('BOOTH #713');
   });
 
   it('generates valid thermal roll PDFs for 3x2, 2x3, 2.25x1.25, and 4x6 presets', async () => {
