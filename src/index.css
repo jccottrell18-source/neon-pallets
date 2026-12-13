@@ -1,0 +1,199 @@
+@import "tailwindcss";
+
+@theme {
+  --color-neon-bg: #0b1020;
+  --color-neon-surface: #11182c;
+  --color-neon-card: #162038;
+  --color-neon-border: #243252;
+  --color-neon-cyan: #22d3ee;
+  --color-neon-lime: #a3e635;
+  --color-neon-amber: #fbbf24;
+  --color-neon-rose: #fb7185;
+  --color-neon-violet: #a78bfa;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --target-size: 24px;
+  --neon-bg: #0b1020;
+  --neon-surface: #11182c;
+  --neon-card: #162038;
+  --neon-border: #243252;
+  --neon-cyan: #22d3ee;
+  --neon-lime: #a3e635;
+  --scrollbar-track: #0f172a;
+  --scrollbar-thumb: #334155;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  accent-color: var(--neon-cyan);
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
+}
+
+html {
+  background-color: var(--neon-bg);
+  color: #f1f5f9;
+  font-family: var(--font-sans);
+  scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  min-height: 100dvh;
+  margin: 0;
+  background-color: var(--neon-bg);
+  overflow-wrap: break-word;
+}
+
+img,
+video {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
+@layer base {
+  select {
+    max-width: 100%;
+    min-width: 0;
+    text-overflow: ellipsis;
+  }
+
+  input,
+  textarea {
+    max-width: 100%;
+    min-width: 0;
+  }
+}
+
+/* Minimum touch/pointer targets without bloating checkboxes/radios */
+:where(
+    button,
+    select,
+    [role="button"],
+    input:not([type="checkbox"]):not([type="radio"]),
+    label:has(input[type="checkbox"], input[type="radio"])
+  ) {
+  min-block-size: var(--target-size);
+}
+
+.touch-target {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+}
+
+/* Safe-area padding utilities for notched phones & mobile bottom nav */
+.pt-safe {
+  padding-top: max(0.5rem, env(safe-area-inset-top, 0px));
+}
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+.px-safe {
+  padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+  padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+}
+
+/* Neon surface & glow helpers */
+.neon-panel {
+  background: linear-gradient(180deg, rgba(22, 32, 56, 0.94) 0%, rgba(15, 23, 42, 0.96) 100%);
+  border: 1px solid rgba(34, 211, 238, 0.16);
+  box-shadow: 0 8px 28px rgba(2, 6, 23, 0.45);
+}
+
+.neon-glow-cyan {
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.35), 0 0 22px rgba(34, 211, 238, 0.14);
+}
+
+.neon-glow-lime {
+  box-shadow: 0 0 0 1px rgba(163, 230, 53, 0.35), 0 0 22px rgba(163, 230, 53, 0.14);
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+}
+
+/* Thermal & US Letter QR Label Print Styles */
+.print-only {
+  display: none;
+}
+
+@media print {
+  :root {
+    color-scheme: light;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    min-height: auto !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .label-sheet {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(2.5in, 1fr));
+    gap: 0.15in;
+    padding: 0;
+    margin: 0;
+  }
+
+  .label-card,
+  .thermal-label {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border: 1px solid #000000 !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    box-shadow: none !important;
+  }
+
+  .thermal-label-page {
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .thermal-label-page:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+}
