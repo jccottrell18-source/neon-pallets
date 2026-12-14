@@ -1,0 +1,130 @@
+import { describe, it, expect } from 'vitest';
+import {
+  computeBulkRepricePreview,
+  summarizeBulkRepriceSelection,
+} from '../../src/utils/bulkPriceHelper';
+
+describe('bulkPriceHelper', () => {
+  it('computes 30% MSRP reprice preview with live cost basis, delta, and profit', () => {
+    const preview = computeBulkRepricePreview(
+      { msrp: 149.0, resaleValue: 99.0, costBasis: 28.5 },
+      { rule: 'msrp_pct', value: 30 }
+    );
+
+    expect(preview.costBasis).toBe(28.5);
+    expect(preview.currentListed).toBe(99);
+    expect(preview.proposedPrice).toBe(44.7);
+    expect(preview.delta).toBe(-54.3);
+    expect(preview.deltaPct).toBe(-55);
+    expect(preview.estProfit).toBe(16.2);
+    expect(preview.estMarginPct).toBe(36);
+    expect(preview.belowCost).toBe(false);
+    expect(preview.changed).toBe(true);
+  });
+
+  it('respects cost floor when enabled and flags below-cost when disabled', () => {
+    const item = { msrp: 100, resaleValue: 60, costBasis: 45 };
+
+    const floored = computeBulkRepricePreview(item, {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: true,
+    });
+    expect(floored.proposedPrice).toBe(45);
+    expect(floored.estProfit).toBe(0);
+    expect(floored.belowCost).toBe(false);
+
+    const unfloored = computeBulkRepricePreview(item, {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: false,
+    });
+    expect(unfloored.proposedPrice).toBe(30);
+    expect(unfloored.estProfit).toBe(-15);
+    expect(unfloored.belowCost).toBe(true);
+  });
+
+  it('supports pct_off_current, pct_up_current, cost_markup_pct, flat_delta, and none rules', () => {
+    const base = { msrp: 200, resaleValue: 100, costBasis: 40 };
+
+    expect(
+      computeBulkRepricePreview(base, { rule: 'pct_off_current', value: 25 }).proposedPrice
+    ).toBe(75);
+    expect(
+      computeBulkRepricePreview(base, { rule: 'pct_up_current', value: 10 }).proposedPrice
+    ).toBe(110);
+    expect(
+      computeBulkRepricePreview(base, { rule: 'cost_markup_pct', value: 100 }).proposedPrice
+    ).toBe(80);
+    expect(
+      computeBulkRepricePreview(base, { rule: 'flat_delta', value: -12.5 }).proposedPrice
+    ).toBe(87.5);
+
+    const unchanged = computeBulkRepricePreview(base, { rule: 'none', value: 50 });
+    expect(unchanged.proposedPrice).toBe(100);
+    expect(unchanged.delta).toBe(0);
+    expect(unchanged.changed).toBe(false);
+  });
+
+  it('gives per-item manual override precedence over rule and cost floor', () => {
+    const preview = computeBulkRepricePreview(
+      { msrp: 200, resaleValue: 120, costBasis: 50 },
+      {
+        rule: 'msrp_pct',
+        value: 50,
+        respectCostFloor: true,
+        manualOverride: 42.25,
+      }
+    );
+
+    expect(preview.proposedPrice).toBe(42.25);
+    expect(preview.delta).toBe(-77.75);
+    expect(preview.estProfit).toBe(-7.75);
+    expect(preview.belowCost).toBe(true);
+    expect(preview.changed).toBe(true);
+  });
+
+  it('falls back to current listed price when MSRP or costBasis is zero', () => {
+    const noMsrp = computeBulkRepricePreview(
+      { msrp: 0, resaleValue: 55, costBasis: 20 },
+      { rule: 'msrp_pct', value: 30 }
+    );
+    expect(noMsrp.proposedPrice).toBe(55);
+    expect(noMsrp.changed).toBe(false);
+
+    const noCost = computeBulkRepricePreview(
+      { msrp: 100, resaleValue: 55, costBasis: 0 },
+      { rule: 'cost_markup_pct', value: 100 }
+    );
+    expect(noCost.proposedPrice).toBe(55);
+    expect(noCost.belowCost).toBe(false);
+  });
+
+  it('aggregates quantity-weighted selection totals accurately with overrides', () => {
+    const items = [
+      { id: 'a', msrp: 149, resaleValue: 99, costBasis: 25, quantity: 9 },
+      { id: 'b', msrp: 400, resaleValue: 250, costBasis: 130, quantity: 1 },
+      { id: 'c', msrp: 0, resaleValue: 30, costBasis: 10, quantity: 2 },
+    ];
+
+    const totals = summarizeBulkRepriceSelection(items, {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: false,
+      manualOverrides: { c: 25 },
+    });
+
+    // Item a: qty 9, cost 25*9=225, current 99*9=891, proposed 44.70*9=402.30 (changed, profit +177.30)
+    // Item b: qty 1, cost 130, current 250, proposed 120 (changed, belowCost, profit -10)
+    // Item c: qty 2, cost 10*2=20, current 30*2=60, proposed 25*2=50 (manual override, changed, profit +30)
+    expect(totals.itemCount).toBe(3);
+    expect(totals.unitCount).toBe(12);
+    expect(totals.changedCount).toBe(3);
+    expect(totals.belowCostCount).toBe(1);
+    expect(totals.totalCostBasis).toBe(375);
+    expect(totals.totalCurrentListed).toBe(1201);
+    expect(totals.totalProposedListed).toBe(572.3);
+    expect(totals.totalDelta).toBe(-628.7);
+    expect(totals.totalEstProfit).toBe(197.3);
+  });
+});

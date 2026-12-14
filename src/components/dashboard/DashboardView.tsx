@@ -3,6 +3,7 @@ import {
   Archive,
   ArrowRight,
   ArrowUpRight,
+  Check,
   CheckSquare,
   ExternalLink,
   FileText,
@@ -15,9 +16,11 @@ import {
   Receipt,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Split,
   Square,
   Store,
+  Tag,
   Trash2,
   TrendingUp,
   AlertTriangle,
@@ -28,8 +31,27 @@ import {
 import { saveAttachmentRecord } from '../../db/indexedDb';
 import { analyzeReceiptDocument } from '../../services/geminiService';
 import { useInventory } from '../../state/InventoryContext';
-import { getItemRootId, type Pallet, type PalletDocument, type PalletItem } from '../../types';
-import { getPalletLandedCost } from '../../utils/costCalculator';
+import {
+  ensureSoldDate,
+  getBaseSku,
+  getItemRootId,
+  getStatusSkuSuffix,
+  type ItemStatus,
+  type Pallet,
+  type PalletDocument,
+  type PalletItem,
+} from '../../types';
+import {
+  computeBulkRepricePreview,
+  summarizeBulkRepriceSelection,
+  type BulkPriceRule,
+} from '../../utils/bulkPriceHelper';
+import {
+  applyStatusCogsTransition,
+  calculateWeightedCosts,
+  getPalletLandedCost,
+  isItemUnsalvageableForCogs,
+} from '../../utils/costCalculator';
 import {
   formatBoothOptionLabel,
   formatBoothShortLabel,
@@ -91,7 +113,9 @@ export default function DashboardView({
     updatePallet,
     deletePallets,
     upsertItems,
+    deleteItems,
     upsertStore,
+    createSnapshot,
   } = useInventory();
 
   const [sectionTab, setSectionTab] = useState<'pallets' | 'inventory' | 'restock' | 'listings'>('pallets');
@@ -100,10 +124,25 @@ export default function DashboardView({
   const [palletBoothFilter, setPalletBoothFilter] = useState<string>('All');
   const [selectedPalletIds, setSelectedPalletIds] = useState<string[]>([]);
 
-  // Master Inventory quick search state
+  // Master Inventory Register & Inline Bulk Edit state
   const [invSearch, setInvSearch] = useState('');
   const [invStatus, setInvStatus] = useState<'All' | 'Active' | 'Sold' | 'Stolen' | 'Damaged' | 'Stale'>('All');
   const [invBooth, setInvBooth] = useState<string>('All');
+  const [invPallet, setInvPallet] = useState<string>('All');
+  const [invShowAll, setInvShowAll] = useState<boolean>(false);
+  const [selectedInvIds, setSelectedInvIds] = useState<string[]>([]);
+  const [invBulkMode, setInvBulkMode] = useState<boolean>(false);
+  const [invPriceRule, setInvPriceRule] = useState<BulkPriceRule>('none');
+  const [invPriceValue, setInvPriceValue] = useState<string>('30');
+  const [invRespectCostFloor, setInvRespectCostFloor] = useState<boolean>(false);
+  const [invBulkTargetBooth, setInvBulkTargetBooth] = useState<string>('');
+  const [invBulkTargetStatus, setInvBulkTargetStatus] = useState<string>('');
+  const [invBulkTargetPallet, setInvBulkTargetPallet] = useState<string>('');
+  const [invQueueNeedsQr, setInvQueueNeedsQr] = useState<boolean>(true);
+  const [invManualPriceOverrides, setInvManualPriceOverrides] = useState<Record<string, number>>({});
+  const [invManualCostOverrides, setInvManualCostOverrides] = useState<Record<string, number>>({});
+  const [invBulkBusy, setInvBulkBusy] = useState<boolean>(false);
+  const [invBulkNotice, setInvBulkNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
 
   // Create Pallet Modal (single, AI receipt scan, or bulk multi-line)
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -375,12 +414,20 @@ export default function DashboardView({
     });
   }, [pallets, palletSearch, palletStatusTab, palletBoothFilter]);
 
+  const palletNameById = useMemo(
+    () => new Map(pallets.map((p) => [p.id, p.name])),
+    [pallets]
+  );
+
   const filteredInventory = useMemo(() => {
     const q = invSearch.trim().toLowerCase();
     return items.filter((it) => {
       if (invStatus === 'Stale') {
         if (it.status !== 'Active' || daysSince(it.dateAdded) < 30) return false;
       } else if (invStatus !== 'All' && it.status !== invStatus) {
+        return false;
+      }
+      if (invPallet !== 'All' && it.palletId !== invPallet) {
         return false;
       }
       const b = normalizeBoothNumber(it.boothNumber);
@@ -393,14 +440,253 @@ export default function DashboardView({
         return false;
       }
       if (!q) return true;
+      const pName = (palletNameById.get(it.palletId) || '').toLowerCase();
       return (
         it.name.toLowerCase().includes(q) ||
         it.sku.toLowerCase().includes(q) ||
         (it.modelNumber || '').toLowerCase().includes(q) ||
-        (it.description || '').toLowerCase().includes(q)
+        (it.description || '').toLowerCase().includes(q) ||
+        pName.includes(q)
       );
     });
-  }, [items, invSearch, invStatus, invBooth]);
+  }, [items, invSearch, invStatus, invBooth, invPallet, palletNameById]);
+
+  const parsedInvPriceValue = Number(invPriceValue) || 0;
+
+  const selectedInventoryItems = useMemo(() => {
+    if (selectedInvIds.length === 0) return [];
+    const idSet = new Set(selectedInvIds);
+    return filteredInventory.filter((it) => idSet.has(it.id));
+  }, [filteredInventory, selectedInvIds]);
+
+  const invSelectionTotals = useMemo(() => {
+    const effectiveItems = selectedInventoryItems.map((it) => ({
+      ...it,
+      costBasis:
+        invManualCostOverrides[it.id] !== undefined
+          ? invManualCostOverrides[it.id]
+          : it.costBasis,
+    }));
+    return summarizeBulkRepriceSelection(effectiveItems, {
+      rule: invPriceRule,
+      value: parsedInvPriceValue,
+      respectCostFloor: invRespectCostFloor,
+      manualOverrides: invManualPriceOverrides,
+    });
+  }, [
+    selectedInventoryItems,
+    invPriceRule,
+    parsedInvPriceValue,
+    invRespectCostFloor,
+    invManualPriceOverrides,
+    invManualCostOverrides,
+  ]);
+
+  const allFilteredInvSelected =
+    filteredInventory.length > 0 &&
+    filteredInventory.every((it) => selectedInvIds.includes(it.id));
+
+  const openInlineMasterBulkEdit = (opts: {
+    booth?: string;
+    palletId?: string;
+    status?: typeof invStatus;
+  }) => {
+    const nextBooth = opts.booth ?? 'All';
+    const nextPallet = opts.palletId ?? 'All';
+    const nextStatus = opts.status ?? 'Active';
+    setInvBooth(nextBooth);
+    setInvPallet(nextPallet);
+    setInvStatus(nextStatus);
+    setInvSearch('');
+    setInvBulkMode(true);
+    setInvBulkNotice(null);
+    setInvManualPriceOverrides({});
+    setInvManualCostOverrides({});
+    setInvPriceRule('none');
+    setInvBulkTargetBooth('');
+    setInvBulkTargetStatus('');
+    setInvBulkTargetPallet('');
+
+    // Pre-select all items matching the chosen store/pallet filter so user can immediately reprice
+    const preselected = items
+      .filter((it) => {
+        if (nextStatus === 'Stale') {
+          if (it.status !== 'Active' || daysSince(it.dateAdded) < 30) return false;
+        } else if (nextStatus !== 'All' && it.status !== nextStatus) {
+          return false;
+        }
+        if (nextPallet !== 'All' && it.palletId !== nextPallet) return false;
+        const b = normalizeBoothNumber(it.boothNumber);
+        if (nextBooth === 'Unassigned' && b) return false;
+        if (
+          nextBooth !== 'All' &&
+          nextBooth !== 'Unassigned' &&
+          !isItemInBoothScope(it.boothNumber, nextBooth)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map((it) => it.id);
+    setSelectedInvIds(preselected);
+    setSectionTab('inventory');
+  };
+
+  const handleApplyMasterBulkEdits = async (openTagPrintAfter = false) => {
+    if (selectedInventoryItems.length === 0 || invBulkBusy) return;
+    setInvBulkBusy(true);
+    setInvBulkNotice(null);
+    try {
+      await createSnapshot(
+        `Before Master Bulk Edit (${selectedInventoryItems.length} items)`,
+        false
+      );
+      const nowIso = new Date().toISOString();
+      const cleanBooth =
+        invBulkTargetBooth === '__UNASSIGNED__'
+          ? ''
+          : invBulkTargetBooth.trim()
+            ? normalizeBoothNumber(invBulkTargetBooth)
+            : undefined;
+      if (cleanBooth) {
+        await upsertStore({ boothNumber: cleanBooth });
+      }
+
+      const affectedPalletsForCogs = new Set<string>();
+      const updatedList: PalletItem[] = [];
+
+      for (const item of selectedInventoryItems) {
+        const overriddenCost = invManualCostOverrides[item.id];
+        const effectiveCost =
+          overriddenCost !== undefined && Number.isFinite(overriddenCost)
+            ? Math.max(0, Number(overriddenCost.toFixed(2)))
+            : Number(item.costBasis) || 0;
+
+        const preview = computeBulkRepricePreview(
+          { ...item, costBasis: effectiveCost },
+          {
+            rule: invPriceRule,
+            value: parsedInvPriceValue,
+            respectCostFloor: invRespectCostFloor,
+            manualOverride: invManualPriceOverrides[item.id],
+          }
+        );
+
+        const nextStatus = (invBulkTargetStatus || item.status) as ItemStatus;
+        const transitioned = applyStatusCogsTransition(item, nextStatus);
+        const baseSku = getBaseSku(item.sku);
+        const nextSku =
+          invBulkTargetStatus && nextStatus !== item.status
+            ? `${baseSku}${getStatusSkuSuffix(nextStatus)}`
+            : item.sku;
+
+        const priceChanged = preview.changed;
+        let nextRow: PalletItem = {
+          ...item,
+          sku: nextSku,
+          status: nextStatus,
+          condition: invBulkTargetStatus ? transitioned.condition : item.condition,
+          unsalvageable: invBulkTargetStatus ? transitioned.unsalvageable : item.unsalvageable,
+          costBasis: effectiveCost,
+          resaleValue: preview.proposedPrice,
+          ...(cleanBooth !== undefined ? { boothNumber: cleanBooth } : {}),
+          ...(invBulkTargetPallet ? { palletId: invBulkTargetPallet } : {}),
+          ...(nextStatus === 'Sold' && item.soldPrice === null
+            ? { soldPrice: preview.proposedPrice }
+            : {}),
+          dateUpdated: nowIso,
+        };
+        if (priceChanged && invQueueNeedsQr) {
+          delete nextRow.tagPrintedAt;
+        }
+        if (nextRow.status === 'Sold') {
+          nextRow = ensureSoldDate(nextRow);
+        }
+
+        if (
+          invBulkTargetStatus &&
+          isItemUnsalvageableForCogs(item) !== isItemUnsalvageableForCogs(nextRow)
+        ) {
+          affectedPalletsForCogs.add(nextRow.palletId);
+        }
+        updatedList.push(nextRow);
+      }
+
+      const updatedById = new Map(updatedList.map((u) => [u.id, u]));
+      const finalUpserts: PalletItem[] = [...updatedList];
+
+      // Auto-recalculate MSRP-weighted COGS for any pallet whose Damaged/Active eligibility flipped
+      if (affectedPalletsForCogs.size > 0) {
+        const addedIds = new Set(finalUpserts.map((u) => u.id));
+        for (const pid of affectedPalletsForCogs) {
+          const pal = pallets.find((p) => p.id === pid);
+          const landed = pal ? getPalletLandedCost(pal) : 0;
+          if (!pal || landed <= 0) continue;
+          const palletPool = items
+            .filter((i) => i.palletId === pid)
+            .map((i) => updatedById.get(i.id) || i);
+          const reweighted = calculateWeightedCosts(palletPool, landed, {
+            zeroWeightDamaged: true,
+          });
+          for (const rw of reweighted) {
+            if (addedIds.has(rw.id)) {
+              const idx = finalUpserts.findIndex((x) => x.id === rw.id);
+              if (idx >= 0) finalUpserts[idx] = rw;
+            } else {
+              finalUpserts.push(rw);
+              addedIds.add(rw.id);
+            }
+          }
+        }
+      }
+
+      await upsertItems(finalUpserts);
+      const updatedIds = updatedList.map((u) => u.id);
+
+      setInvManualPriceOverrides({});
+      setInvManualCostOverrides({});
+      setInvPriceRule('none');
+      setInvBulkTargetBooth('');
+      setInvBulkTargetStatus('');
+      setInvBulkTargetPallet('');
+      setInvBulkNotice({
+        tone: 'info',
+        text: `Updated ${updatedList.length} item(s)${
+          invSelectionTotals.changedCount > 0 && invQueueNeedsQr
+            ? ` (${invSelectionTotals.changedCount} repriced & queued in Needs QR)`
+            : ''
+        }. Safety Snapshot saved automatically.`,
+      });
+
+      if (openTagPrintAfter) {
+        onOpenTagPrint('all', updatedIds);
+      }
+    } catch (err) {
+      setInvBulkNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Bulk update failed.',
+      });
+    } finally {
+      setInvBulkBusy(false);
+    }
+  };
+
+  const handleDeleteSelectedMasterItems = async () => {
+    if (selectedInventoryItems.length === 0) return;
+    if (
+      !window.confirm(
+        `Delete ${selectedInventoryItems.length} selected inventory item(s)? A Safety Snapshot will be saved automatically.`
+      )
+    ) {
+      return;
+    }
+    await deleteItems(selectedInventoryItems.map((i) => i.id));
+    setSelectedInvIds([]);
+    setInvBulkNotice({
+      tone: 'info',
+      text: `Deleted ${selectedInventoryItems.length} item(s).`,
+    });
+  };
 
   const unassignedActiveItems = useMemo(
     () => items.filter((i) => i.status === 'Active' && !normalizeBoothNumber(i.boothNumber)),
@@ -882,7 +1168,13 @@ export default function DashboardView({
               {b.activeUnits > 0 && (
                 <button
                   type="button"
-                  onClick={() => onOpenMarkdownQueue(b.boothKey || '__UNASSIGNED__')}
+                  onClick={() =>
+                    openInlineMasterBulkEdit({
+                      booth: b.boothKey || 'Unassigned',
+                      palletId: 'All',
+                      status: 'Active',
+                    })
+                  }
                   className="w-full py-1.5 px-2 rounded-lg bg-amber-400/10 hover:bg-amber-400/20 border border-amber-400/30 text-amber-200 text-[11px] font-bold cursor-pointer"
                 >
                   Mass Edit Store Prices
@@ -1131,14 +1423,30 @@ export default function DashboardView({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                      <button
-                        type="button"
-                        onClick={() => onOpenIntake(pallet.id)}
-                        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-lime-300 cursor-pointer"
-                      >
-                        + Break Down Items
-                      </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenIntake(pallet.id)}
+                          className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-lime-300 cursor-pointer"
+                        >
+                          + Break Down
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openInlineMasterBulkEdit({
+                              palletId: pallet.id,
+                              booth: 'All',
+                              status: 'Active',
+                            })
+                          }
+                          className="px-2.5 py-1.5 rounded-xl bg-amber-400/10 hover:bg-amber-400/20 border border-amber-400/30 text-xs font-semibold text-amber-200 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <SlidersHorizontal size={12} aria-hidden="true" />
+                          <span>Bulk Edit</span>
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={() => onSelectPallet(pallet.id)}
@@ -1156,26 +1464,54 @@ export default function DashboardView({
         </div>
       )}
 
-      {/* Master Inventory Register */}
+      {/* Master Inventory Register + Inline Mass & Bulk Edit Workbench */}
       {sectionTab === 'inventory' && (
         <div className="space-y-3">
-          <div className="flex flex-col md:flex-row gap-2.5 min-w-0">
-            <div className="relative flex-1 min-w-0">
+          {/* Multi-Dimensional Filters: Search, Status, Store/Booth, Pallet + Bulk Edit Toggle */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 min-w-0">
+            <div className="relative sm:col-span-2 lg:col-span-4 min-w-0">
               <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="search"
                 aria-label="Search master inventory"
                 value={invSearch}
                 onChange={(e) => setInvSearch(e.target.value)}
-                placeholder="Search SKU, name, model #, description..."
+                placeholder="Search SKU, name, model #, or pallet..."
                 className="w-full min-w-0 pl-9 pr-3 py-2.5 rounded-xl bg-[#11182c] border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 outline-none"
               />
             </div>
             <select
+              aria-label="Filter inventory by booth or store"
+              value={invBooth}
+              onChange={(e) => setInvBooth(e.target.value)}
+              className="lg:col-span-3 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
+            >
+              <option value="All">All Stores &amp; Backstock</option>
+              {stores.map((s) => (
+                <option key={s.boothNumber} value={s.boothNumber}>
+                  {formatBoothOptionLabel(s)}
+                </option>
+              ))}
+              <option value="Unassigned">Unassigned Backstock</option>
+            </select>
+            <select
+              aria-label="Filter inventory by pallet"
+              value={invPallet}
+              onChange={(e) => setInvPallet(e.target.value)}
+              className="lg:col-span-3 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
+            >
+              <option value="All">All Pallets (All Inventory)</option>
+              {pallets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <select
               aria-label="Filter inventory by status"
               value={invStatus}
               onChange={(e) => setInvStatus(e.target.value as typeof invStatus)}
-              className="min-w-0 w-full md:w-auto max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
+              className="lg:col-span-2 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
             >
               <option value="All">All Statuses</option>
               <option value="Active">Active</option>
@@ -1184,59 +1520,574 @@ export default function DashboardView({
               <option value="Damaged">Damaged</option>
               <option value="Stale">Stale (30d+)</option>
             </select>
-            <select
-              aria-label="Filter inventory by booth"
-              value={invBooth}
-              onChange={(e) => setInvBooth(e.target.value)}
-              className="min-w-0 w-full md:w-auto max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
-            >
-              <option value="All">All Booths</option>
-              {stores.map((s) => (
-                <option key={s.boothNumber} value={s.boothNumber}>
-                  {formatBoothOptionLabel(s)}
-                </option>
-              ))}
-              <option value="Unassigned">Unassigned Backstock</option>
-            </select>
           </div>
 
-          <div className="rounded-2xl border border-slate-800 bg-[#11182c] overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-slate-800 text-xs text-slate-400 flex items-center justify-between">
-              <span>Showing {Math.min(120, filteredInventory.length)} of {filteredInventory.length} item(s)</span>
+          {invBulkNotice && (
+            <div
+              role="status"
+              className={`rounded-xl px-4 py-2.5 text-xs border flex items-center justify-between gap-2 ${
+                invBulkNotice.tone === 'error'
+                  ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                  : 'bg-lime-500/15 border-lime-400/40 text-lime-200'
+              }`}
+            >
+              <span>{invBulkNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setInvBulkNotice(null)}
+                className="text-slate-300 hover:text-white font-bold px-1.5 cursor-pointer"
+              >
+                ×
+              </button>
             </div>
-            <div className="divide-y divide-slate-800/80">
-              {filteredInventory.slice(0, 120).map((item) => {
-                const thumb = getRenderableImageSrc(parseImageUrls(item.imageUrl)[0]);
-                return (
+          )}
+
+          {/* Inline Bulk Edit & Live Price Comparison Bar (never navigates away from Master Register) */}
+          {(invBulkMode || selectedInventoryItems.length > 0) && (
+            <section
+              aria-label="Inline bulk edit controls"
+              className="rounded-2xl border border-amber-400/40 bg-[#121a30] p-3.5 sm:p-4 space-y-3 text-xs shadow-lg shadow-black/30"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal size={15} className="text-amber-300 shrink-0" aria-hidden="true" />
+                  <h3 className="text-sm font-extrabold text-white">
+                    Inline Mass Edit &amp; Cost Comparison
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 font-mono text-[11px]">
+                    {selectedInventoryItems.length} selected ({invSelectionTotals.unitCount} units)
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
-                    key={item.id}
                     type="button"
-                    onClick={() => onOpenItem(item)}
-                    className="w-full px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-800/50 text-left transition-colors cursor-pointer"
+                    onClick={() => setSelectedInvIds(filteredInventory.map((i) => i.id))}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 font-semibold cursor-pointer"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="h-10 w-10 rounded-xl bg-slate-900 border border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
-                        {thumb ? (
-                          <img src={thumb} alt="" className="h-full w-full object-cover" />
-                        ) : (
-                          <Package size={16} className="text-slate-500" aria-hidden="true" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-white truncate">{item.name}</div>
-                        <div className="text-[11px] font-mono text-slate-400 truncate">
-                          {item.sku} · Qty {item.quantity || 1} ·{' '}
-                          {item.boothNumber ? `Booth #${item.boothNumber}` : 'Backstock'}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0 font-mono tabular-nums">
-                      <div className="text-xs font-bold text-lime-300">
-                        {fmtUsd(Number(item.resaleValue) || 0)}
-                      </div>
-                      <div className="text-[11px] text-slate-400">{item.status}</div>
-                    </div>
+                    Select All Filtered ({filteredInventory.length})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedInvIds([]);
+                      setInvManualPriceOverrides({});
+                      setInvManualCostOverrides({});
+                      setInvPriceRule('none');
+                      setInvBulkMode(false);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
+                  >
+                    Close Bulk Edit
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick Price Adjustment Presets */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Tag size={13} className="text-lime-300 mr-0.5 shrink-0" aria-hidden="true" />
+                  {(
+                    [
+                      { id: 'none', val: '0', label: 'Manual / Per-Row' },
+                      { id: 'msrp_pct', val: '30', label: '30% MSRP' },
+                      { id: 'msrp_pct', val: '50', label: '50% MSRP' },
+                      { id: 'msrp_pct', val: '60', label: '60% MSRP' },
+                      { id: 'pct_off_current', val: '15', label: '-15% Off Ask' },
+                      { id: 'pct_off_current', val: '25', label: '-25% Off Ask' },
+                      { id: 'pct_up_current', val: '10', label: '+10% Up' },
+                      { id: 'cost_markup_pct', val: '100', label: 'Cost ×2 (+100%)' },
+                    ] as const
+                  ).map((preset) => {
+                    const active =
+                      invPriceRule === preset.id &&
+                      (preset.id === 'none' || invPriceValue === preset.val);
+                    return (
+                      <button
+                        key={`${preset.id}-${preset.val}`}
+                        type="button"
+                        onClick={() => {
+                          setInvPriceRule(preset.id);
+                          setInvPriceValue(preset.val);
+                          setInvManualPriceOverrides({});
+                        }}
+                        className={`px-2.5 py-1.5 rounded-xl font-bold border cursor-pointer ${
+                          active
+                            ? 'bg-amber-400 text-slate-950 border-amber-300'
+                            : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-slate-500'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Custom Rule + Target Store / Pallet / Status Row */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <select
+                      aria-label="Bulk price rule type"
+                      value={invPriceRule}
+                      onChange={(e) => {
+                        setInvPriceRule(e.target.value as BulkPriceRule);
+                        setInvManualPriceOverrides({});
+                      }}
+                      className="flex-1 min-w-0 rounded-xl bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-white"
+                    >
+                      <option value="none">Keep / Manual Price</option>
+                      <option value="msrp_pct">Custom % of MSRP</option>
+                      <option value="pct_off_current">Custom % Off Ask</option>
+                      <option value="pct_up_current">Custom % Increase</option>
+                      <option value="cost_markup_pct">Cost Basis + % Markup</option>
+                      <option value="flat_delta">Flat +/- $ Change</option>
+                    </select>
+                    {invPriceRule !== 'none' && (
+                      <input
+                        type="number"
+                        step="1"
+                        aria-label="Bulk price rule value"
+                        value={invPriceValue}
+                        onChange={(e) => {
+                          setInvPriceValue(e.target.value);
+                          setInvManualPriceOverrides({});
+                        }}
+                        className="w-16 rounded-xl bg-slate-900 border border-cyan-400/50 px-2 py-1.5 font-mono text-white text-right"
+                      />
+                    )}
+                  </div>
+
+                  <select
+                    aria-label="Bulk move selected items to booth or store"
+                    value={invBulkTargetBooth}
+                    onChange={(e) => setInvBulkTargetBooth(e.target.value)}
+                    className="min-w-0 w-full rounded-xl bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-white"
+                  >
+                    <option value="">Booth: (Keep Current)</option>
+                    <option value="__UNASSIGNED__">Move to Unassigned Backstock</option>
+                    {stores.map((s) => (
+                      <option key={s.boothNumber} value={s.boothNumber}>
+                        Move to {formatBoothOptionLabel(s)}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Bulk move selected items to pallet"
+                    value={invBulkTargetPallet}
+                    onChange={(e) => setInvBulkTargetPallet(e.target.value)}
+                    className="min-w-0 w-full rounded-xl bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-white"
+                  >
+                    <option value="">Pallet: (Keep Current)</option>
+                    {pallets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Move to {p.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Bulk update status for selected items"
+                    value={invBulkTargetStatus}
+                    onChange={(e) => setInvBulkTargetStatus(e.target.value)}
+                    className="min-w-0 w-full rounded-xl bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-white"
+                  >
+                    <option value="">Status: (Keep Current)</option>
+                    <option value="Active">Set Active</option>
+                    <option value="Sold">Set Sold</option>
+                    <option value="Stolen">Set Stolen</option>
+                    <option value="Damaged">Set Damaged ($0 COGS)</option>
+                  </select>
+
+                  <div className="flex flex-col justify-center gap-1">
+                    <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={invRespectCostFloor}
+                        onChange={(e) => setInvRespectCostFloor(e.target.checked)}
+                        className="accent-lime-400"
+                      />
+                      <span>Cost-floor guard</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={invQueueNeedsQr}
+                        onChange={(e) => setInvQueueNeedsQr(e.target.checked)}
+                        className="accent-cyan-400"
+                      />
+                      <span>Queue repriced for QR</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {/* Live Cost Basis vs Current Listed vs New Repriced Totals Strip */}
+              <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-3 py-2.5 grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono tabular-nums">
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Base Cost Paid (COGS)</div>
+                  <div className="text-sm font-bold text-cyan-300">
+                    {fmtUsd(invSelectionTotals.totalCostBasis)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Current Listed</div>
+                  <div className="text-sm font-bold text-slate-200">
+                    {fmtUsd(invSelectionTotals.totalCurrentListed)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Repriced Listed</div>
+                  <div className="text-sm font-bold text-lime-300 flex items-center gap-1.5">
+                    <span>{fmtUsd(invSelectionTotals.totalProposedListed)}</span>
+                    {Math.abs(invSelectionTotals.totalDelta) >= 0.01 && (
+                      <span
+                        className={`text-[10px] px-1 rounded ${
+                          invSelectionTotals.totalDelta < 0
+                            ? 'bg-amber-400/20 text-amber-300'
+                            : 'bg-lime-400/20 text-lime-300'
+                        }`}
+                      >
+                        {invSelectionTotals.totalDelta > 0 ? '+' : ''}
+                        {fmtUsd(invSelectionTotals.totalDelta)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Est. Gross Profit</div>
+                  <div
+                    className={`text-sm font-bold ${
+                      invSelectionTotals.totalEstProfit < 0 ? 'text-rose-400' : 'text-emerald-300'
+                    }`}
+                  >
+                    {invSelectionTotals.totalEstProfit >= 0 ? '+' : '-'}
+                    {fmtUsd(Math.abs(invSelectionTotals.totalEstProfit))}
+                  </div>
+                </div>
+                <div className="col-span-2 lg:col-span-1 flex items-center justify-end gap-1.5 text-[11px]">
+                  {invSelectionTotals.belowCostCount > 0 ? (
+                    <span className="text-rose-400 font-bold inline-flex items-center gap-1">
+                      <AlertTriangle size={13} aria-hidden="true" />
+                      {invSelectionTotals.belowCostCount} below cost
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">
+                      {invSelectionTotals.changedCount} price change(s)
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={selectedInventoryItems.length === 0 || invBulkBusy}
+                    onClick={() => void handleApplyMasterBulkEdits(false)}
+                    className="px-3.5 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-40 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {invBulkBusy ? (
+                      <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Check size={14} aria-hidden="true" />
+                    )}
+                    <span>Apply Edits ({selectedInventoryItems.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedInventoryItems.length === 0 || invBulkBusy}
+                    onClick={() => void handleApplyMasterBulkEdits(true)}
+                    className="px-3.5 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-40 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <QrCode size={14} aria-hidden="true" />
+                    <span>Apply &amp; Print QR Tags</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedInventoryItems.length === 0}
+                    onClick={() =>
+                      onOpenTagPrint(
+                        'all',
+                        selectedInventoryItems.map((i) => i.id)
+                      )
+                    }
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-cyan-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <QrCode size={13} aria-hidden="true" />
+                    <span>Print Selected</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={selectedInventoryItems.length === 0}
+                  onClick={() => void handleDeleteSelectedMasterItems()}
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 border border-rose-400/35 text-rose-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  <span>Delete Selected</span>
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* Inventory List Container */}
+          <div className="rounded-2xl border border-slate-800 bg-[#11182c] overflow-hidden">
+            <div className="px-3 sm:px-4 py-2.5 border-b border-slate-800 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (allFilteredInvSelected) {
+                      const visibleSet = new Set(filteredInventory.map((i) => i.id));
+                      setSelectedInvIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+                    } else {
+                      setSelectedInvIds(filteredInventory.map((i) => i.id));
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 font-bold text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                >
+                  {allFilteredInvSelected ? (
+                    <CheckSquare size={16} aria-hidden="true" />
+                  ) : (
+                    <Square size={16} aria-hidden="true" />
+                  )}
+                  <span>
+                    {allFilteredInvSelected ? 'Deselect All' : 'Select All'} ({filteredInventory.length})
+                  </span>
+                </button>
+                <span className="text-slate-400 font-mono">
+                  Showing {invShowAll ? filteredInventory.length : Math.min(120, filteredInventory.length)} of{' '}
+                  {filteredInventory.length}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {!invShowAll && filteredInventory.length > 120 && (
+                  <button
+                    type="button"
+                    onClick={() => setInvShowAll(true)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 font-semibold cursor-pointer"
+                  >
+                    Show All {filteredInventory.length}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !invBulkMode;
+                    setInvBulkMode(next);
+                    if (next && selectedInvIds.length === 0 && filteredInventory.length > 0) {
+                      setSelectedInvIds(filteredInventory.map((i) => i.id));
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 border cursor-pointer ${
+                    invBulkMode
+                      ? 'bg-amber-400 text-slate-950 border-amber-300'
+                      : 'bg-amber-400/15 hover:bg-amber-400/25 text-amber-200 border-amber-400/35'
+                  }`}
+                >
+                  <SlidersHorizontal size={13} aria-hidden="true" />
+                  <span>{invBulkMode ? 'Bulk Edit Active' : 'Bulk Edit'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-800/80">
+              {(invShowAll ? filteredInventory : filteredInventory.slice(0, 120)).map((item) => {
+                const thumb = getRenderableImageSrc(parseImageUrls(item.imageUrl)[0]);
+                const isSelected = selectedInvIds.includes(item.id);
+                const showInlineCompare = invBulkMode || isSelected;
+                const effectiveCost =
+                  invManualCostOverrides[item.id] !== undefined
+                    ? invManualCostOverrides[item.id]
+                    : Number(item.costBasis) || 0;
+                const preview = computeBulkRepricePreview(
+                  { ...item, costBasis: effectiveCost },
+                  {
+                    rule: isSelected ? invPriceRule : 'none',
+                    value: parsedInvPriceValue,
+                    respectCostFloor: invRespectCostFloor,
+                    manualOverride: invManualPriceOverrides[item.id],
+                  }
+                );
+                const palletLabel = palletNameById.get(item.palletId);
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`px-3 sm:px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 transition-colors ${
+                      isSelected ? 'bg-cyan-400/5' : 'hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        aria-label={`Select ${item.name}`}
+                        onClick={() =>
+                          setSelectedInvIds((prev) =>
+                            prev.includes(item.id)
+                              ? prev.filter((id) => id !== item.id)
+                              : [...prev, item.id]
+                          )
+                        }
+                        className="p-1 text-slate-400 hover:text-cyan-300 cursor-pointer shrink-0"
+                      >
+                        {isSelected ? (
+                          <CheckSquare size={18} className="text-cyan-300" />
+                        ) : (
+                          <Square size={18} />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onOpenItem(item)}
+                        className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="h-10 w-10 rounded-xl bg-slate-900 border border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
+                          {thumb ? (
+                            <img src={thumb} alt="" className="h-full w-full object-cover" />
+                          ) : (
+                            <Package size={16} className="text-slate-500" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white hover:text-cyan-300 truncate">
+                            {item.name}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-400 mt-0.5">
+                            <span>{item.sku}</span>
+                            <span>·</span>
+                            <span>Qty {item.quantity || 1}</span>
+                            <span>·</span>
+                            <span className="text-cyan-300">
+                              {normalizeBoothNumber(item.boothNumber) || 'Backstock'}
+                            </span>
+                            {palletLabel && (
+                              <>
+                                <span>·</span>
+                                <span className="text-slate-400 truncate max-w-[160px]">
+                                  {palletLabel}
+                                </span>
+                              </>
+                            )}
+                            <span>·</span>
+                            <span>{item.status}</span>
+                            {Number(item.msrp) > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="text-slate-300">
+                                  MSRP {fmtUsd(Number(item.msrp))}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+
+                    {/* Side-by-side Base Cost Paid vs Current Listed vs New Repriced Ask & Est. Profit */}
+                    {showInlineCompare ? (
+                      <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 pl-8 lg:pl-0 shrink-0 font-mono text-xs tabular-nums">
+                        <label
+                          className="inline-flex items-center gap-1 text-cyan-300"
+                          title="Base Cost Basis paid per unit (editable)"
+                        >
+                          <span className="text-[10px] uppercase text-slate-400">Paid</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            aria-label={`Base cost paid for ${item.name}`}
+                            value={effectiveCost}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              setInvManualCostOverrides((prev) => ({ ...prev, [item.id]: val }));
+                              if (!selectedInvIds.includes(item.id)) {
+                                setSelectedInvIds((prev) => [...prev, item.id]);
+                              }
+                            }}
+                            className="w-20 px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 text-right outline-none focus:border-cyan-400"
+                          />
+                        </label>
+
+                        <span className="text-slate-400" title="Currently listed asking price">
+                          Now{' '}
+                          <span
+                            className={
+                              preview.changed ? 'line-through text-slate-500' : 'text-slate-200'
+                            }
+                          >
+                            {fmtUsd(preview.currentListed)}
+                          </span>
+                        </span>
+
+                        <label
+                          className="inline-flex items-center gap-1 text-lime-300 font-bold"
+                          title="New repriced asking price (editable)"
+                        >
+                          <span className="text-[10px] uppercase text-slate-400">New $</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            aria-label={`New asking price for ${item.name}`}
+                            value={preview.proposedPrice}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              setInvManualPriceOverrides((prev) => ({ ...prev, [item.id]: val }));
+                              if (!selectedInvIds.includes(item.id)) {
+                                setSelectedInvIds((prev) => [...prev, item.id]);
+                              }
+                            }}
+                            className="w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
+                          />
+                        </label>
+
+                        {preview.changed && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                              preview.delta < 0
+                                ? 'bg-amber-400/20 text-amber-300'
+                                : 'bg-lime-400/20 text-lime-300'
+                            }`}
+                          >
+                            {preview.delta > 0 ? '+' : ''}
+                            {fmtUsd(preview.delta)}
+                          </span>
+                        )}
+
+                        <span
+                          className={`font-bold min-w-[64px] text-right ${
+                            preview.belowCost ? 'text-rose-400' : 'text-emerald-300'
+                          }`}
+                          title="Estimated profit above base cost paid"
+                        >
+                          {preview.estProfit >= 0 ? '+' : '-'}
+                          {fmtUsd(Math.abs(preview.estProfit))}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between lg:justify-end gap-3 pl-8 lg:pl-0 shrink-0 font-mono tabular-nums text-xs">
+                        <span className="text-cyan-300/90 text-[11px]">
+                          Paid {fmtUsd(Number(item.costBasis) || 0)}
+                        </span>
+                        <span className="font-bold text-lime-300">
+                          {fmtUsd(Number(item.resaleValue) || 0)}
+                        </span>
+                        <span
+                          className={`text-[11px] font-semibold ${
+                            preview.belowCost ? 'text-rose-400' : 'text-emerald-300/90'
+                          }`}
+                        >
+                          {preview.estProfit >= 0 ? '+' : '-'}
+                          {fmtUsd(Math.abs(preview.estProfit))}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 );
               })}
               {filteredInventory.length === 0 && (
