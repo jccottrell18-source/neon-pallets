@@ -1,8 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import {
   computeBulkRepricePreview,
+  getSelectedFilterKeys,
+  isFilterKeySelected,
+  matchesMultiBoothFilter,
+  matchesMultiPalletFilter,
+  reconcileSelectionAfterFilterChange,
   summarizeBulkRepriceSelection,
+  toggleMultiFilterKey,
+  UNASSIGNED_BOOTH_FILTER_KEY,
 } from '../../src/utils/bulkPriceHelper';
+import { isItemInBoothScope, normalizeBoothNumber } from '../../src/utils/storeDirectory';
 
 describe('bulkPriceHelper', () => {
   it('computes 30% MSRP reprice preview with live cost basis, delta, and profit', () => {
@@ -126,5 +134,70 @@ describe('bulkPriceHelper', () => {
     expect(totals.totalProposedListed).toBe(572.3);
     expect(totals.totalDelta).toBe(-628.7);
     expect(totals.totalEstProfit).toBe(197.3);
+  });
+
+  it('toggles subsets of pallets and booths cleanly from all, partial, and empty states', () => {
+    const allPallets = ['p1', 'p2', 'p3', 'p4', 'p5'];
+
+    // Deselecting 1 of 5 pallets from 'all' leaves the other 4 selected
+    const minusP3 = toggleMultiFilterKey('all', 'p3', allPallets);
+    expect(minusP3).toEqual(['p1', 'p2', 'p4', 'p5']);
+    expect(isFilterKeySelected(minusP3, 'p3')).toBe(false);
+    expect(isFilterKeySelected(minusP3, 'p1')).toBe(true);
+
+    // Re-selecting the last unchecked pallet normalizes back to 'all'
+    expect(toggleMultiFilterKey(minusP3, 'p3', allPallets)).toBe('all');
+
+    // Selecting 2 of 5 pallets after Clear ([]) selects only those 2
+    const pick1 = toggleMultiFilterKey([], 'p2', allPallets);
+    const pick2 = toggleMultiFilterKey(pick1, 'p5', allPallets);
+    expect(pick2).toEqual(['p2', 'p5']);
+    expect(getSelectedFilterKeys(pick2, allPallets)).toEqual(['p2', 'p5']);
+    expect(matchesMultiPalletFilter('p2', pick2)).toBe(true);
+    expect(matchesMultiPalletFilter('p5', pick2)).toBe(true);
+    expect(matchesMultiPalletFilter('p1', pick2)).toBe(false);
+    expect(matchesMultiPalletFilter('p2', [])).toBe(false);
+  });
+
+  it('matches multi-booth subsets including Crawfordsville alias and Unassigned Backstock', () => {
+    const subset = ['713-CRA', UNASSIGNED_BOOTH_FILTER_KEY];
+    expect(
+      matchesMultiBoothFilter('713-CRA', subset, normalizeBoothNumber, isItemInBoothScope)
+    ).toBe(true);
+    expect(
+      matchesMultiBoothFilter('713', subset, normalizeBoothNumber, isItemInBoothScope)
+    ).toBe(true);
+    expect(
+      matchesMultiBoothFilter('', subset, normalizeBoothNumber, isItemInBoothScope)
+    ).toBe(true);
+    expect(
+      matchesMultiBoothFilter('713-LAF', subset, normalizeBoothNumber, isItemInBoothScope)
+    ).toBe(false);
+    expect(
+      matchesMultiBoothFilter('713-LAF', [], normalizeBoothNumber, isItemInBoothScope)
+    ).toBe(false);
+    expect(
+      matchesMultiBoothFilter('713-LAF', 'all', normalizeBoothNumber, isItemInBoothScope)
+    ).toBe(true);
+  });
+
+  it('reconciles item selections cleanly when toggling pallets/booths in Bulk Edit mode', () => {
+    // User cleared pallets -> 0 filtered -> then checks Pallet 1 => Pallet 1 items auto-select
+    expect(reconcileSelectionAfterFilterChange([], [], ['a1', 'a2'], true)).toEqual(['a1', 'a2']);
+
+    // User manually unchecked a2 in Pallet 1, then checks Pallet 2 => keeps a2 unchecked, auto-selects b1/b2
+    expect(
+      reconcileSelectionAfterFilterChange(['a1'], ['a1', 'a2'], ['a1', 'a2', 'b1', 'b2'], true)
+    ).toEqual(['a1', 'b1', 'b2']);
+
+    // User unchecks Pallet 2 => prunes b1/b2 cleanly
+    expect(
+      reconcileSelectionAfterFilterChange(['a1', 'b1', 'b2'], ['a1', 'a2', 'b1', 'b2'], ['a1', 'a2'], true)
+    ).toEqual(['a1']);
+
+    // User explicitly deselected all items while items were visible => toggling another pallet keeps 0 selected
+    expect(
+      reconcileSelectionAfterFilterChange([], ['a1', 'a2'], ['a1', 'a2', 'b1'], true)
+    ).toEqual([]);
   });
 });

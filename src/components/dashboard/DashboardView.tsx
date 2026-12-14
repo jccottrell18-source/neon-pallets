@@ -5,6 +5,8 @@ import {
   ArrowUpRight,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   FileText,
   Layers,
@@ -43,8 +45,16 @@ import {
 } from '../../types';
 import {
   computeBulkRepricePreview,
+  getSelectedFilterKeys,
+  isFilterKeySelected,
+  matchesMultiBoothFilter,
+  matchesMultiPalletFilter,
+  reconcileSelectionAfterFilterChange,
   summarizeBulkRepriceSelection,
+  toggleMultiFilterKey,
+  UNASSIGNED_BOOTH_FILTER_KEY,
   type BulkPriceRule,
+  type MultiFilterSelection,
 } from '../../utils/bulkPriceHelper';
 import {
   applyStatusCogsTransition,
@@ -127,8 +137,9 @@ export default function DashboardView({
   // Master Inventory Register & Inline Bulk Edit state
   const [invSearch, setInvSearch] = useState('');
   const [invStatus, setInvStatus] = useState<'All' | 'Active' | 'Sold' | 'Stolen' | 'Damaged' | 'Stale'>('All');
-  const [invBooth, setInvBooth] = useState<string>('All');
-  const [invPallet, setInvPallet] = useState<string>('All');
+  const [invSelectedBooths, setInvSelectedBooths] = useState<MultiFilterSelection>('all');
+  const [invSelectedPallets, setInvSelectedPallets] = useState<MultiFilterSelection>('all');
+  const [invFiltersOpen, setInvFiltersOpen] = useState<boolean>(true);
   const [invShowAll, setInvShowAll] = useState<boolean>(false);
   const [selectedInvIds, setSelectedInvIds] = useState<string[]>([]);
   const [invBulkMode, setInvBulkMode] = useState<boolean>(false);
@@ -419,24 +430,12 @@ export default function DashboardView({
     [pallets]
   );
 
-  const filteredInventory = useMemo(() => {
+  const invBaseItems = useMemo(() => {
     const q = invSearch.trim().toLowerCase();
     return items.filter((it) => {
       if (invStatus === 'Stale') {
         if (it.status !== 'Active' || daysSince(it.dateAdded) < 30) return false;
       } else if (invStatus !== 'All' && it.status !== invStatus) {
-        return false;
-      }
-      if (invPallet !== 'All' && it.palletId !== invPallet) {
-        return false;
-      }
-      const b = normalizeBoothNumber(it.boothNumber);
-      if (invBooth === 'Unassigned' && b) return false;
-      if (
-        invBooth !== 'All' &&
-        invBooth !== 'Unassigned' &&
-        !isItemInBoothScope(it.boothNumber, invBooth)
-      ) {
         return false;
       }
       if (!q) return true;
@@ -449,7 +448,103 @@ export default function DashboardView({
         pName.includes(q)
       );
     });
-  }, [items, invSearch, invStatus, invBooth, invPallet, palletNameById]);
+  }, [items, invSearch, invStatus, palletNameById]);
+
+  const boothFilterOptions = useMemo(() => {
+    const opts = stores.map((s) => {
+      const count = invBaseItems.filter((it) =>
+        isItemInBoothScope(it.boothNumber, s.boothNumber)
+      ).length;
+      return {
+        key: s.boothNumber,
+        label: formatBoothShortLabel(s.boothNumber, stores),
+        count,
+      };
+    });
+    const unassignedCount = invBaseItems.filter((it) => !normalizeBoothNumber(it.boothNumber)).length;
+    opts.push({
+      key: UNASSIGNED_BOOTH_FILTER_KEY,
+      label: 'Unassigned Backstock',
+      count: unassignedCount,
+    });
+    return opts;
+  }, [stores, invBaseItems]);
+
+  const palletFilterOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const it of invBaseItems) {
+      counts.set(it.palletId, (counts.get(it.palletId) || 0) + 1);
+    }
+    const opts = pallets.map((p) => ({
+      key: p.id,
+      label: p.name,
+      count: counts.get(p.id) || 0,
+      archived: p.status === 'Archived',
+    }));
+    const known = new Set(pallets.map((p) => p.id));
+    for (const [pid, count] of counts.entries()) {
+      if (pid && !known.has(pid)) {
+        opts.push({ key: pid, label: pid, count, archived: false });
+      }
+    }
+    return opts;
+  }, [pallets, invBaseItems]);
+
+  const allBoothFilterKeys = useMemo(
+    () => boothFilterOptions.map((o) => o.key),
+    [boothFilterOptions]
+  );
+  const allPalletFilterKeys = useMemo(
+    () => palletFilterOptions.map((o) => o.key),
+    [palletFilterOptions]
+  );
+  const selectedBoothKeys = useMemo(
+    () => getSelectedFilterKeys(invSelectedBooths, allBoothFilterKeys),
+    [invSelectedBooths, allBoothFilterKeys]
+  );
+  const selectedPalletKeys = useMemo(
+    () => getSelectedFilterKeys(invSelectedPallets, allPalletFilterKeys),
+    [invSelectedPallets, allPalletFilterKeys]
+  );
+
+  const filteredInventory = useMemo(() => {
+    return invBaseItems.filter(
+      (it) =>
+        matchesMultiBoothFilter(
+          it.boothNumber,
+          invSelectedBooths,
+          normalizeBoothNumber,
+          isItemInBoothScope
+        ) && matchesMultiPalletFilter(it.palletId, invSelectedPallets)
+    );
+  }, [invBaseItems, invSelectedBooths, invSelectedPallets]);
+
+  const updateInvBoothOrPalletFilters = (
+    nextBooths: MultiFilterSelection,
+    nextPallets: MultiFilterSelection
+  ) => {
+    const prevFilteredIds = filteredInventory.map((it) => it.id);
+    const nextFilteredIds = invBaseItems
+      .filter(
+        (it) =>
+          matchesMultiBoothFilter(
+            it.boothNumber,
+            nextBooths,
+            normalizeBoothNumber,
+            isItemInBoothScope
+          ) && matchesMultiPalletFilter(it.palletId, nextPallets)
+      )
+      .map((it) => it.id);
+
+    setInvSelectedBooths(nextBooths);
+    setInvSelectedPallets(nextPallets);
+
+    if (invBulkMode || selectedInvIds.length > 0) {
+      setSelectedInvIds((prev) =>
+        reconcileSelectionAfterFilterChange(prev, prevFilteredIds, nextFilteredIds, invBulkMode)
+      );
+    }
+  };
 
   const parsedInvPriceValue = Number(invPriceValue) || 0;
 
@@ -487,15 +582,16 @@ export default function DashboardView({
     filteredInventory.every((it) => selectedInvIds.includes(it.id));
 
   const openInlineMasterBulkEdit = (opts: {
-    booth?: string;
-    palletId?: string;
+    booths?: MultiFilterSelection;
+    pallets?: MultiFilterSelection;
     status?: typeof invStatus;
   }) => {
-    const nextBooth = opts.booth ?? 'All';
-    const nextPallet = opts.palletId ?? 'All';
+    const nextBooths: MultiFilterSelection = opts.booths ?? 'all';
+    const nextPallets: MultiFilterSelection = opts.pallets ?? 'all';
     const nextStatus = opts.status ?? 'Active';
-    setInvBooth(nextBooth);
-    setInvPallet(nextPallet);
+    setInvSelectedBooths(nextBooths);
+    setInvSelectedPallets(nextPallets);
+    setInvFiltersOpen(true);
     setInvStatus(nextStatus);
     setInvSearch('');
     setInvBulkMode(true);
@@ -507,7 +603,7 @@ export default function DashboardView({
     setInvBulkTargetStatus('');
     setInvBulkTargetPallet('');
 
-    // Pre-select all items matching the chosen store/pallet filter so user can immediately reprice
+    // Pre-select all items matching the chosen store(s)/pallet(s) filter so user can immediately reprice
     const preselected = items
       .filter((it) => {
         if (nextStatus === 'Stale') {
@@ -515,17 +611,14 @@ export default function DashboardView({
         } else if (nextStatus !== 'All' && it.status !== nextStatus) {
           return false;
         }
-        if (nextPallet !== 'All' && it.palletId !== nextPallet) return false;
-        const b = normalizeBoothNumber(it.boothNumber);
-        if (nextBooth === 'Unassigned' && b) return false;
-        if (
-          nextBooth !== 'All' &&
-          nextBooth !== 'Unassigned' &&
-          !isItemInBoothScope(it.boothNumber, nextBooth)
-        ) {
-          return false;
-        }
-        return true;
+        return (
+          matchesMultiBoothFilter(
+            it.boothNumber,
+            nextBooths,
+            normalizeBoothNumber,
+            isItemInBoothScope
+          ) && matchesMultiPalletFilter(it.palletId, nextPallets)
+        );
       })
       .map((it) => it.id);
     setSelectedInvIds(preselected);
@@ -1147,7 +1240,9 @@ export default function DashboardView({
               <button
                 type="button"
                 onClick={() => {
-                  setInvBooth(b.boothKey || 'Unassigned');
+                  setInvSelectedBooths([b.boothKey || UNASSIGNED_BOOTH_FILTER_KEY]);
+                  setInvSelectedPallets('all');
+                  setInvFiltersOpen(true);
                   setSectionTab('inventory');
                 }}
                 className="text-left cursor-pointer"
@@ -1170,8 +1265,8 @@ export default function DashboardView({
                   type="button"
                   onClick={() =>
                     openInlineMasterBulkEdit({
-                      booth: b.boothKey || 'Unassigned',
-                      palletId: 'All',
+                      booths: [b.boothKey || UNASSIGNED_BOOTH_FILTER_KEY],
+                      pallets: 'all',
                       status: 'Active',
                     })
                   }
@@ -1299,6 +1394,21 @@ export default function DashboardView({
                 {selectedPalletIds.length} pallet(s) selected
               </span>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const chosenPallets = [...selectedPalletIds];
+                    setSelectedPalletIds([]);
+                    openInlineMasterBulkEdit({
+                      booths: 'all',
+                      pallets: chosenPallets,
+                      status: 'Active',
+                    });
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-amber-200 font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <SlidersHorizontal size={13} /> Bulk Edit Items
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleBulkToggleArchive('Archived')}
@@ -1436,8 +1546,8 @@ export default function DashboardView({
                           type="button"
                           onClick={() =>
                             openInlineMasterBulkEdit({
-                              palletId: pallet.id,
-                              booth: 'All',
+                              pallets: [pallet.id],
+                              booths: 'all',
                               status: 'Active',
                             })
                           }
@@ -1467,9 +1577,9 @@ export default function DashboardView({
       {/* Master Inventory Register + Inline Mass & Bulk Edit Workbench */}
       {sectionTab === 'inventory' && (
         <div className="space-y-3">
-          {/* Multi-Dimensional Filters: Search, Status, Store/Booth, Pallet + Bulk Edit Toggle */}
+          {/* Multi-Dimensional Filters: Search, Status, Multi-Select Booths & Pallets */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 min-w-0">
-            <div className="relative sm:col-span-2 lg:col-span-4 min-w-0">
+            <div className="relative sm:col-span-2 lg:col-span-6 min-w-0">
               <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="search"
@@ -1481,37 +1591,10 @@ export default function DashboardView({
               />
             </div>
             <select
-              aria-label="Filter inventory by booth or store"
-              value={invBooth}
-              onChange={(e) => setInvBooth(e.target.value)}
-              className="lg:col-span-3 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
-            >
-              <option value="All">All Stores &amp; Backstock</option>
-              {stores.map((s) => (
-                <option key={s.boothNumber} value={s.boothNumber}>
-                  {formatBoothOptionLabel(s)}
-                </option>
-              ))}
-              <option value="Unassigned">Unassigned Backstock</option>
-            </select>
-            <select
-              aria-label="Filter inventory by pallet"
-              value={invPallet}
-              onChange={(e) => setInvPallet(e.target.value)}
-              className="lg:col-span-3 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
-            >
-              <option value="All">All Pallets (All Inventory)</option>
-              {pallets.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            <select
               aria-label="Filter inventory by status"
               value={invStatus}
               onChange={(e) => setInvStatus(e.target.value as typeof invStatus)}
-              className="lg:col-span-2 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
+              className="lg:col-span-3 min-w-0 w-full max-w-full rounded-xl bg-[#11182c] border border-slate-700 px-3 py-2 text-xs text-white"
             >
               <option value="All">All Statuses</option>
               <option value="Active">Active</option>
@@ -1520,7 +1603,188 @@ export default function DashboardView({
               <option value="Damaged">Damaged</option>
               <option value="Stale">Stale (30d+)</option>
             </select>
+            <button
+              type="button"
+              onClick={() => setInvFiltersOpen((o) => !o)}
+              aria-expanded={invFiltersOpen}
+              className={`lg:col-span-3 min-w-0 w-full rounded-xl border px-3 py-2 text-xs font-bold inline-flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                invSelectedBooths !== 'all' || invSelectedPallets !== 'all'
+                  ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-200'
+                  : 'bg-[#11182c] border-slate-700 text-slate-200 hover:border-slate-500'
+              }`}
+            >
+              <span className="truncate font-mono">
+                Booths {selectedBoothKeys.length}/{allBoothFilterKeys.length} · Pallets{' '}
+                {selectedPalletKeys.length}/{allPalletFilterKeys.length}
+              </span>
+              {invFiltersOpen ? (
+                <ChevronUp size={15} className="shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown size={15} className="shrink-0" aria-hidden="true" />
+              )}
+            </button>
           </div>
+
+          {/* Multi-Select Booths & Pallets Filter Chips (Select/Deselect Any Subset) */}
+          {invFiltersOpen && (
+            <section
+              aria-label="Select or deselect booths and pallets"
+              className="rounded-2xl border border-slate-800 bg-[#11182c] p-3 sm:p-3.5 space-y-3 text-xs"
+            >
+              {/* Booths / Stores Multi-Select */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Store size={13} className="text-cyan-300 shrink-0" aria-hidden="true" />
+                    <span className="font-bold text-slate-200">Booths / Stores</span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      ({selectedBoothKeys.length} of {allBoothFilterKeys.length} selected)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => updateInvBoothOrPalletFilters('all', invSelectedPallets)}
+                      className={`px-2 py-0.5 rounded-lg font-semibold cursor-pointer ${
+                        invSelectedBooths === 'all'
+                          ? 'bg-cyan-400/20 text-cyan-200 border border-cyan-400/40'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      }`}
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateInvBoothOrPalletFilters([], invSelectedPallets)}
+                      className={`px-2 py-0.5 rounded-lg font-semibold cursor-pointer ${
+                        selectedBoothKeys.length === 0
+                          ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      }`}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {boothFilterOptions.map((opt) => {
+                    const checked = isFilterKeySelected(invSelectedBooths, opt.key);
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        onClick={() =>
+                          updateInvBoothOrPalletFilters(
+                            toggleMultiFilterKey(invSelectedBooths, opt.key, allBoothFilterKeys),
+                            invSelectedPallets
+                          )
+                        }
+                        className={`px-2.5 py-1.5 rounded-xl border inline-flex items-center gap-1.5 font-semibold transition-colors cursor-pointer ${
+                          checked
+                            ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-100'
+                            : 'bg-slate-900/80 border-slate-700/80 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                        }`}
+                      >
+                        {checked ? (
+                          <CheckSquare size={14} className="text-cyan-300 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Square size={14} className="text-slate-500 shrink-0" aria-hidden="true" />
+                        )}
+                        <span className="truncate max-w-[200px]">{opt.label}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                            checked ? 'bg-cyan-400/20 text-cyan-200' : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {opt.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Pallets Multi-Select */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Package size={13} className="text-lime-300 shrink-0" aria-hidden="true" />
+                    <span className="font-bold text-slate-200">Pallets</span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      ({selectedPalletKeys.length} of {allPalletFilterKeys.length} selected)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => updateInvBoothOrPalletFilters(invSelectedBooths, 'all')}
+                      className={`px-2 py-0.5 rounded-lg font-semibold cursor-pointer ${
+                        invSelectedPallets === 'all'
+                          ? 'bg-lime-400/20 text-lime-200 border border-lime-400/40'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      }`}
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateInvBoothOrPalletFilters(invSelectedBooths, [])}
+                      className={`px-2 py-0.5 rounded-lg font-semibold cursor-pointer ${
+                        selectedPalletKeys.length === 0
+                          ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      }`}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                  {palletFilterOptions.map((opt) => {
+                    const checked = isFilterKeySelected(invSelectedPallets, opt.key);
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        onClick={() =>
+                          updateInvBoothOrPalletFilters(
+                            invSelectedBooths,
+                            toggleMultiFilterKey(invSelectedPallets, opt.key, allPalletFilterKeys)
+                          )
+                        }
+                        className={`px-2.5 py-1.5 rounded-xl border inline-flex items-center gap-1.5 font-semibold transition-colors cursor-pointer ${
+                          checked
+                            ? 'bg-lime-400/15 border-lime-400/50 text-lime-100'
+                            : 'bg-slate-900/80 border-slate-700/80 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                        }`}
+                      >
+                        {checked ? (
+                          <CheckSquare size={14} className="text-lime-300 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Square size={14} className="text-slate-500 shrink-0" aria-hidden="true" />
+                        )}
+                        <span className="truncate max-w-[220px]">{opt.label}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                            checked ? 'bg-lime-400/20 text-lime-200' : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {opt.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {palletFilterOptions.length === 0 && (
+                    <span className="text-slate-500">No pallets yet.</span>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
 
           {invBulkNotice && (
             <div
@@ -2091,8 +2355,20 @@ export default function DashboardView({
                 );
               })}
               {filteredInventory.length === 0 && (
-                <div className="p-8 text-center text-xs text-slate-400">
-                  No matching inventory records.
+                <div className="p-8 text-center text-xs text-slate-400 space-y-1.5">
+                  {selectedBoothKeys.length === 0 ? (
+                    <p>
+                      No booths selected — tap one or more booths above (or click{' '}
+                      <strong className="text-cyan-300">All</strong>) to show inventory.
+                    </p>
+                  ) : selectedPalletKeys.length === 0 ? (
+                    <p>
+                      No pallets selected — tap one or more pallets above (or click{' '}
+                      <strong className="text-lime-300">All</strong>) to show inventory.
+                    </p>
+                  ) : (
+                    <p>No matching inventory records.</p>
+                  )}
                 </div>
               )}
             </div>

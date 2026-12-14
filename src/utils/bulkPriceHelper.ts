@@ -1,5 +1,113 @@
 import type { PalletItem } from '../types';
 
+export type MultiFilterSelection = 'all' | string[];
+
+export const UNASSIGNED_BOOTH_FILTER_KEY = '__UNASSIGNED__';
+
+export function isFilterKeySelected(
+  selection: MultiFilterSelection,
+  key: string
+): boolean {
+  return selection === 'all' || selection.includes(key);
+}
+
+export function getSelectedFilterKeys(
+  selection: MultiFilterSelection,
+  allKeys: string[]
+): string[] {
+  if (selection === 'all') return [...allKeys];
+  const valid = new Set(allKeys);
+  return selection.filter((k) => valid.has(k));
+}
+
+/**
+ * Toggles a single booth or pallet key in a multi-select filter:
+ * - From `'all'`, clicking a key deselects ONLY that key (leaving all other keys selected).
+ * - From an explicit list, clicking a selected key removes it; clicking an unselected key adds it.
+ * - Normalizes back to `'all'` once every key in `allKeys` is selected.
+ */
+export function toggleMultiFilterKey(
+  selection: MultiFilterSelection,
+  key: string,
+  allKeys: string[]
+): MultiFilterSelection {
+  if (allKeys.length === 0) return 'all';
+  const current = selection === 'all' ? [...allKeys] : getSelectedFilterKeys(selection, allKeys);
+  const exists = current.includes(key);
+  const next = exists ? current.filter((k) => k !== key) : [...current, key];
+  if (next.length === allKeys.length && allKeys.every((k) => next.includes(k))) {
+    return 'all';
+  }
+  return next;
+}
+
+/**
+ * Matches an item's booth against a multi-select booth filter (`'all'` or list of booth keys
+ * plus optional `UNASSIGNED_BOOTH_FILTER_KEY`).
+ */
+export function matchesMultiBoothFilter(
+  itemBooth: string | undefined | null,
+  selection: MultiFilterSelection,
+  normalizeBoothFn: (val?: string | null) => string,
+  inBoothScopeFn: (
+    itemBooth: string | undefined | null,
+    targetBooth: string | undefined | null
+  ) => boolean
+): boolean {
+  if (selection === 'all') return true;
+  if (selection.length === 0) return false;
+  const norm = normalizeBoothFn(itemBooth);
+  if (!norm) {
+    return selection.includes(UNASSIGNED_BOOTH_FILTER_KEY);
+  }
+  return selection.some(
+    (key) => key !== UNASSIGNED_BOOTH_FILTER_KEY && inBoothScopeFn(itemBooth, key)
+  );
+}
+
+/**
+ * Matches an item's palletId against a multi-select pallet filter.
+ */
+export function matchesMultiPalletFilter(
+  itemPalletId: string | undefined | null,
+  selection: MultiFilterSelection
+): boolean {
+  if (selection === 'all') return true;
+  if (selection.length === 0) return false;
+  return Boolean(itemPalletId && selection.includes(itemPalletId));
+}
+
+/**
+ * Keeps item checkbox selections intuitive when toggling booths/pallets during Bulk Edit:
+ * - Prunes items that left the filtered view.
+ * - Preserves manual per-item unchecks on items that stayed in view.
+ * - Auto-selects newly revealed items when `autoSelectNewlyShown` is true and the user
+ *   hadn't explicitly cleared all selections while items were visible.
+ */
+export function reconcileSelectionAfterFilterChange(
+  prevSelectedIds: string[],
+  prevFilteredIds: string[],
+  nextFilteredIds: string[],
+  autoSelectNewlyShown: boolean
+): string[] {
+  const prevFilteredSet = new Set(prevFilteredIds);
+  const nextFilteredSet = new Set(nextFilteredIds);
+  const keptSet = new Set(prevSelectedIds.filter((id) => nextFilteredSet.has(id)));
+
+  const shouldAddNewlyShown =
+    autoSelectNewlyShown && (prevSelectedIds.length > 0 || prevFilteredIds.length === 0);
+
+  if (shouldAddNewlyShown) {
+    for (const id of nextFilteredIds) {
+      if (!prevFilteredSet.has(id)) {
+        keptSet.add(id);
+      }
+    }
+  }
+
+  return nextFilteredIds.filter((id) => keptSet.has(id));
+}
+
 export type BulkPriceRule =
   | 'none'
   | 'msrp_pct'
