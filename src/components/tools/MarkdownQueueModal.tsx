@@ -274,10 +274,10 @@ export default function MarkdownQueueModal({
         e.preventDefault();
         onClose();
       }}
-      className="m-auto w-[min(100vw-1rem,68rem)] max-h-[92dvh] rounded-2xl border border-amber-400/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
+      className="m-auto w-[min(100vw-0.75rem,68rem)] max-h-[94dvh] rounded-2xl border border-amber-400/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
     >
-      <div className="flex flex-col max-h-[92dvh] min-h-0 min-w-0">
-        <header className="px-4 sm:px-6 py-4 bg-[#11182c] border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+      <div className="flex flex-col flex-1 min-h-0 h-full min-w-0">
+        <header className="px-4 sm:px-6 py-3 sm:py-4 bg-[#11182c] border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/30 text-amber-300 shrink-0">
               <TrendingDown className="w-5 h-5" aria-hidden="true" />
@@ -301,8 +301,10 @@ export default function MarkdownQueueModal({
           </button>
         </header>
 
+        {/* Scrollable body (Controls + List scroll together on phones so nothing gets squeezed out) */}
+        <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain">
         {/* Controls */}
-        <div className="p-4 sm:px-6 bg-[#0f172a] border-b border-slate-800 space-y-3 text-xs shrink-0 min-w-0">
+        <div className="p-3 sm:px-6 sm:py-4 bg-[#0f172a] border-b border-slate-800 space-y-2.5 text-xs min-w-0">
           {/* Store / Booth Filter across ALL pallets + Search */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
             <label className="flex items-center gap-2 text-slate-300 min-w-0">
@@ -447,7 +449,7 @@ export default function MarkdownQueueModal({
         </div>
 
         {/* List */}
-        <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden p-4 sm:px-6 space-y-2">
+        <div className="p-3 sm:px-6 sm:py-4 space-y-2 min-w-0">
           {qualifyingItems.map((item) => {
             const checked = selectedIds.includes(item.id);
             const days = getDaysInStock(item);
@@ -565,9 +567,10 @@ export default function MarkdownQueueModal({
             </p>
           )}
         </div>
+        </div>
 
         {/* Footer */}
-        <footer className="px-4 sm:px-6 py-4 bg-[#11182c] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <footer className="px-4 sm:px-6 py-3 sm:py-4 bg-[#11182c] border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
           <div className="text-xs text-slate-300 space-y-0.5">
             <div>
               Selected: <strong className="text-white">{selectedRows.length}</strong> listing(s)

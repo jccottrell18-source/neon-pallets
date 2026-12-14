@@ -33,6 +33,7 @@ import { getPalletLandedCost } from '../../utils/costCalculator';
 import {
   formatBoothOptionLabel,
   formatBoothShortLabel,
+  isItemInBoothScope,
   normalizeBoothNumber,
 } from '../../utils/storeDirectory';
 import {
@@ -221,12 +222,14 @@ export default function DashboardView({
 
     const ensureBucket = (rawBooth?: string) => {
       const norm = normalizeBoothNumber(rawBooth);
-      const key = norm || '__UNASSIGNED__';
+      // Merge legacy bare '713' into canonical Crawfordsville '713-CRA' so Dashboard never shows duplicate Booth 713 cards
+      const canonical = norm === '713' ? '713-CRA' : norm;
+      const key = canonical || '__UNASSIGNED__';
       let bucket = map.get(key);
       if (!bucket) {
         bucket = {
-          boothKey: norm,
-          label: norm ? formatBoothShortLabel(norm, stores) : 'Unassigned Backstock',
+          boothKey: canonical,
+          label: canonical ? formatBoothShortLabel(canonical, stores) : 'Unassigned Backstock',
           activeUnits: 0,
           soldUnits: 0,
           activeValue: 0,
@@ -358,7 +361,7 @@ export default function DashboardView({
       if (
         palletBoothFilter !== 'All' &&
         palletBoothFilter !== 'Unassigned' &&
-        pBooth.toLowerCase() !== palletBoothFilter.toLowerCase()
+        !isItemInBoothScope(p.boothNumber, palletBoothFilter)
       ) {
         return false;
       }
@@ -382,7 +385,11 @@ export default function DashboardView({
       }
       const b = normalizeBoothNumber(it.boothNumber);
       if (invBooth === 'Unassigned' && b) return false;
-      if (invBooth !== 'All' && invBooth !== 'Unassigned' && b.toLowerCase() !== invBooth.toLowerCase()) {
+      if (
+        invBooth !== 'All' &&
+        invBooth !== 'Unassigned' &&
+        !isItemInBoothScope(it.boothNumber, invBooth)
+      ) {
         return false;
       }
       if (!q) return true;

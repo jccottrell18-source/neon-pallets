@@ -974,9 +974,9 @@ export default function AuditScannerModal({
           }
         }
       }}
-      className="m-auto w-[min(100vw-1rem,68rem)] max-h-[92dvh] rounded-2xl border border-cyan-500/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
+      className="m-auto w-[min(100vw-0.75rem,68rem)] max-h-[94dvh] rounded-2xl border border-cyan-500/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
     >
-      <div className="flex flex-col max-h-[92dvh] min-h-0 min-w-0">
+      <div className="flex flex-col flex-1 min-h-0 h-full min-w-0">
         {/* Header */}
         <header className="px-4 sm:px-6 py-4 bg-[#11182c] border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">

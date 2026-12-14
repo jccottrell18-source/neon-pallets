@@ -96,6 +96,28 @@ li {
   min-block-size: var(--target-size);
 }
 
+/* Mobile-safe native <dialog> layout so popups never clip or lock scrolling on phones */
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 1rem);
+  max-width: calc(100vw - 0.75rem);
+  margin: auto;
+  overflow: hidden;
+  --target-size: 36px;
+}
+
+dialog[open] > div {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+}
+
+dialog [class*="overflow-y-auto"] {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
+
 .touch-target {
   min-block-size: 44px;
   min-inline-size: 44px;
