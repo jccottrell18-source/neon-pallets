@@ -85,7 +85,8 @@ export interface InventoryContextValue {
   commitSalesReconciliation: (params: {
     updatedItems: PalletItem[];
     newItems?: PalletItem[];
-    ledgerEntry: SalesExpenseEntry;
+    ledgerEntry?: SalesExpenseEntry;
+    checkpointLabel?: string;
     newAliases?: Record<string, string>;
     reconciledRows?: { rows: SalesLedgerRow[]; boothNumber: string };
     auditLog?: AuditLog;
@@ -453,13 +454,14 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
     async (params: {
       updatedItems: PalletItem[];
       newItems?: PalletItem[];
-      ledgerEntry: SalesExpenseEntry;
+      ledgerEntry?: SalesExpenseEntry;
+      checkpointLabel?: string;
       newAliases?: Record<string, string>;
       reconciledRows?: { rows: SalesLedgerRow[]; boothNumber: string };
       auditLog?: AuditLog;
     }) => {
       await createAutoCheckpointIfNonEmpty(
-        `Before sales reconciliation (${params.ledgerEntry.batchName})`
+        `Before sales reconciliation (${params.ledgerEntry?.batchName || params.checkpointLabel || 'Inventory Only'})`
       );
 
       const allMutatedItems = [
@@ -478,12 +480,14 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
         });
       }
 
-      await putOneInStore(STORE_NAMES.salesLedger, params.ledgerEntry);
-      setSalesLedger((prev) =>
-        [params.ledgerEntry, ...prev.filter((e) => e.id !== params.ledgerEntry.id)].sort((a, b) =>
-          String(b.dateReconciled || '').localeCompare(String(a.dateReconciled || ''))
-        )
-      );
+      if (params.ledgerEntry) {
+        await putOneInStore(STORE_NAMES.salesLedger, params.ledgerEntry);
+        setSalesLedger((prev) =>
+          [params.ledgerEntry!, ...prev.filter((e) => e.id !== params.ledgerEntry!.id)].sort((a, b) =>
+            String(b.dateReconciled || '').localeCompare(String(a.dateReconciled || ''))
+          )
+        );
+      }
 
       if (params.auditLog) {
         await putOneInStore(STORE_NAMES.auditLogs, params.auditLog);

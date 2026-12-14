@@ -33,6 +33,7 @@ import {
 } from '../../types';
 import {
   applyConfirmedSalesMatches,
+  buildLedgerEntryForCommitMode,
   buildSaleRowFingerprint,
   checkDuplicateStatement,
   computeSalesDiscrepancies,
@@ -43,6 +44,7 @@ import {
   parseSalesLedgerCSV,
   type ParsedHardcopyReceipt,
   type ParsedSalesLedgerResult,
+  type ReconcileCommitMode,
 } from '../../utils/salesMatcher';
 import {
   archiveSalesReconciliationHardCopy,
@@ -114,7 +116,7 @@ export default function SalesReconcileModal({
   const [customBooth, setCustomBooth] = useState<string>('');
   const [allowLegacy713Alias, setAllowLegacy713Alias] = useState<boolean>(true);
   const [includeCsvRent, setIncludeCsvRent] = useState<boolean>(true);
-  const [totalsOnlyNoDeduct, setTotalsOnlyNoDeduct] = useState<boolean>(false);
+  const [commitMode, setCommitMode] = useState<ReconcileCommitMode>('full');
 
   const [matchItems, setMatchItems] = useState<SalesMatchItem[]>([]);
   const [filterStatus, setFilterStatus] = useState<'all' | 'high' | 'review' | 'unmatched'>('all');
@@ -130,6 +132,7 @@ export default function SalesReconcileModal({
     entry: SalesExpenseEntry;
     receiptCsv: string;
     soldUnits: number;
+    mode: ReconcileCommitMode;
   } | null>(null);
 
   // Direct Cash Sale state
@@ -284,7 +287,7 @@ export default function SalesReconcileModal({
     setFileName(name);
     setRawCsvText(csvText);
     setNotice(null);
-    setTotalsOnlyNoDeduct(false);
+    setCommitMode('full');
     setIncludeCsvRent(true);
     setHardcopyReceipt(null);
 
@@ -490,10 +493,11 @@ export default function SalesReconcileModal({
     const confirmed = matchItems.filter(
       (m) => m.userDecision === 'confirm' && (m.overrideItemId || m.matchedItem)
     );
-    if (!totalsOnlyNoDeduct && confirmed.length === 0) {
+    const shouldDeductInventory = commitMode !== 'totals_only';
+    if (shouldDeductInventory && confirmed.length === 0) {
       setNotice({
         tone: 'err',
-        text: 'Confirm at least one matched item (or use Statement Totals Only if already deducted).',
+        text: 'Confirm at least one matched item (or switch to Financials Only if stock is already deducted).',
       });
       return;
     }
@@ -508,15 +512,15 @@ export default function SalesReconcileModal({
         await upsertStore({ boothNumber: resolvedBooth });
       }
 
-      const applied = totalsOnlyNoDeduct
-        ? { updatedItems: [], newItems: [], soldUnitsCommitted: 0 }
-        : applyConfirmedSalesMatches({
+      const applied = shouldDeductInventory
+        ? applyConfirmedSalesMatches({
             inventoryItems: items,
             matchItems: confirmed,
             batchName: fileName || 'Trader Bucks CSV',
             targetBoothNumber: resolvedBooth || undefined,
             nowIso,
-          });
+          })
+        : { updatedItems: [], newItems: [], soldUnitsCommitted: 0 };
 
       const newAliases: Record<string, string> = {};
       const receiptItemRows = confirmed.map((m) => {
@@ -543,7 +547,7 @@ export default function SalesReconcileModal({
         (r) => `${r.qty}x [${r.sku}] ${r.itemName} — $${r.grossAmount.toFixed(2)}`
       );
 
-      const ledgerEntry: SalesExpenseEntry = {
+      const candidateLedgerEntry: SalesExpenseEntry = {
         id: `recon-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         batchName: fileName || 'Trader Bucks Sales Ledger',
         dateReconciled: nowIso,
@@ -564,6 +568,16 @@ export default function SalesReconcileModal({
         notes: receiptLines.join('\n'),
       };
 
+      const ledgerEntryToSave = buildLedgerEntryForCommitMode({
+        mode: commitMode,
+        candidateEntry: candidateLedgerEntry,
+        existingEntry: duplicateCheck.isDuplicate ? duplicateCheck.existingEntry : undefined,
+        confirmedCount: confirmed.length,
+        receiptLines,
+      });
+
+      const receiptTargetEntry = ledgerEntryToSave || candidateLedgerEntry;
+
       const changedOriginalItems = applied.updatedItems.filter((u) => {
         const orig = items.find((o) => o.id === u.id);
         return !orig || JSON.stringify(orig) !== JSON.stringify(u);
@@ -579,36 +593,41 @@ export default function SalesReconcileModal({
               itemsLost: 0,
               itemsStolen: 0,
               ...(resolvedBooth ? { boothNumber: resolvedBooth } : {}),
-              notes: `Sales reconciliation "${ledgerEntry.batchName}": ${applied.soldUnitsCommitted} unit(s) marked Sold ($${effectiveTotals.totalGrossSales.toFixed(2)} gross, $${effectiveTotals.totalNetPayout.toFixed(2)} net).`,
+              notes:
+                commitMode === 'inventory_only'
+                  ? `Inventory-only reconciliation "${receiptTargetEntry.batchName}": ${applied.soldUnitsCommitted} unit(s) marked Sold (financials untouched).`
+                  : `Sales reconciliation "${receiptTargetEntry.batchName}": ${applied.soldUnitsCommitted} unit(s) marked Sold ($${effectiveTotals.totalGrossSales.toFixed(2)} gross, $${effectiveTotals.totalNetPayout.toFixed(2)} net).`,
             }
           : undefined;
 
       await commitSalesReconciliation({
         updatedItems: changedOriginalItems,
         newItems: applied.newItems,
-        ledgerEntry,
+        ledgerEntry: ledgerEntryToSave,
+        checkpointLabel: receiptTargetEntry.batchName,
         newAliases,
-        reconciledRows: totalsOnlyNoDeduct
-          ? undefined
-          : {
+        reconciledRows: shouldDeductInventory
+          ? {
               rows: confirmed.map((m) => m.saleRow),
               boothNumber: resolvedBooth,
-            },
+            }
+          : undefined,
         auditLog,
       });
 
-      const receiptCsv = buildReconciliationReceiptCsv(ledgerEntry, receiptItemRows);
+      const receiptCsv = buildReconciliationReceiptCsv(receiptTargetEntry, receiptItemRows);
       await archiveSalesReconciliationHardCopy({
-        ledgerEntry,
+        ledgerEntry: receiptTargetEntry,
         rawCsv: rawCsvText,
         receiptCsv,
         receiptLines,
       });
 
       setCommittedResult({
-        entry: ledgerEntry,
+        entry: receiptTargetEntry,
         receiptCsv,
         soldUnits: applied.soldUnitsCommitted,
+        mode: commitMode,
       });
       setStep('success');
     } catch (err) {
@@ -1167,18 +1186,27 @@ export default function SalesReconcileModal({
                 <div className="space-y-4">
                   {/* Duplicate Statement Guard */}
                   {duplicateCheck.isDuplicate && (
-                    <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-400/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-400/50 flex flex-col gap-2.5 text-xs">
                       <div className="flex items-start gap-2 text-amber-100">
                         <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
-                        <div>
-                          <strong>Possible Duplicate Statement:</strong>{' '}
-                          {duplicateCheck.reason === 'month_and_booth'
-                            ? `${parsedLedger.statementMonth} for Booth #${resolvedBooth} is already recorded.`
-                            : `"${fileName}" matches an existing ledger entry.`}{' '}
-                          ({duplicateCheck.existingEntry?.batchName})
+                        <div className="space-y-0.5">
+                          <div>
+                            <strong>Possible Duplicate Statement:</strong>{' '}
+                            {duplicateCheck.reason === 'month_and_booth'
+                              ? `${parsedLedger.statementMonth} for Booth #${resolvedBooth} is already recorded.`
+                              : `"${fileName}" matches an existing ledger entry.`}{' '}
+                            ({duplicateCheck.existingEntry?.batchName})
+                          </div>
+                          {(duplicateCheck.existingEntry?.matchedCount || 0) === 0 && (
+                            <p className="text-[11px] text-cyan-200">
+                              The existing record has <strong>0 matched items</strong>. Choose{' '}
+                              <strong>Deduct Inventory Only</strong> below to mark your sold items
+                              without double-counting revenue, fees, or rent.
+                            </p>
+                          )}
                         </div>
                       </div>
-                      <div className="flex flex-wrap gap-2 shrink-0">
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
                           onClick={() => {
@@ -1191,16 +1219,33 @@ export default function SalesReconcileModal({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setTotalsOnlyNoDeduct((v) => !v)}
-                          className={`px-3 py-1.5 rounded-lg font-bold cursor-pointer ${
-                            totalsOnlyNoDeduct
-                              ? 'bg-amber-400 text-slate-950'
-                              : 'bg-slate-800 text-slate-200'
+                          onClick={() =>
+                            setCommitMode((m) => (m === 'inventory_only' ? 'full' : 'inventory_only'))
+                          }
+                          className={`px-3 py-1.5 rounded-lg font-bold border cursor-pointer ${
+                            commitMode === 'inventory_only'
+                              ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                              : 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40 hover:bg-cyan-500/25'
                           }`}
                         >
-                          {totalsOnlyNoDeduct
-                            ? 'Totals-Only Mode Active'
-                            : 'Update Totals Without Deducting'}
+                          {commitMode === 'inventory_only'
+                            ? 'Inventory-Only Mode Active (Keep Financials)'
+                            : 'Deduct Inventory Only (Keep Financials)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCommitMode((m) => (m === 'totals_only' ? 'full' : 'totals_only'))
+                          }
+                          className={`px-3 py-1.5 rounded-lg font-bold border cursor-pointer ${
+                            commitMode === 'totals_only'
+                              ? 'bg-amber-400 text-slate-950 border-amber-300'
+                              : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                          }`}
+                        >
+                          {commitMode === 'totals_only'
+                            ? 'Financials-Only Mode Active'
+                            : 'Update Financials Only (No Stock Deduction)'}
                         </button>
                       </div>
                     </div>
@@ -1638,20 +1683,54 @@ export default function SalesReconcileModal({
                     </div>
                   )}
 
-                  {/* Commit Button */}
-                  <div className="flex justify-end gap-2 pt-2">
+                  {/* Commit Mode Selector + Commit Button */}
+                  <div className="pt-2 border-t border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-slate-400 font-semibold mr-1">Save Mode:</span>
+                      {(
+                        [
+                          { id: 'full', label: 'Stock + Financials' },
+                          { id: 'inventory_only', label: 'Deduct Inventory Only' },
+                          { id: 'totals_only', label: 'Financials Only' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setCommitMode(opt.id)}
+                          className={`px-2.5 py-1.5 rounded-xl font-bold border cursor-pointer ${
+                            commitMode === opt.id
+                              ? opt.id === 'inventory_only'
+                                ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                                : opt.id === 'totals_only'
+                                  ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                  : 'bg-lime-400/20 text-lime-200 border-lime-400/50'
+                              : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
                     <button
                       type="button"
                       disabled={isCommitting}
                       onClick={handleCommitReconciliation}
-                      className="px-5 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-slate-950 text-xs font-extrabold inline-flex items-center gap-2 cursor-pointer"
+                      className="px-5 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-slate-950 text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer"
                     >
                       {isCommitting ? (
                         <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                       ) : (
                         <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
                       )}
-                      <span>Commit Sales Reconciliation &amp; Generate Receipt</span>
+                      <span>
+                        {commitMode === 'inventory_only'
+                          ? 'Deduct Inventory Only (Keep Financials)'
+                          : commitMode === 'totals_only'
+                            ? 'Save Financial Totals Only'
+                            : 'Commit Sales Reconciliation & Generate Receipt'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1662,11 +1741,19 @@ export default function SalesReconcileModal({
                 <div className="bg-[#11182c] border border-lime-400/40 rounded-2xl p-6 text-center space-y-4">
                   <CheckCircle2 className="w-12 h-12 text-lime-300 mx-auto" aria-hidden="true" />
                   <div>
-                    <h2 className="text-lg font-bold text-white">Reconciliation Committed!</h2>
+                    <h2 className="text-lg font-bold text-white">
+                      {committedResult.mode === 'inventory_only'
+                        ? 'Inventory Deducted (Financials Preserved)!'
+                        : committedResult.mode === 'totals_only'
+                          ? 'Financial Totals Updated!'
+                          : 'Reconciliation Committed!'}
+                    </h2>
                     <p className="text-xs text-slate-300 mt-1">
-                      {committedResult.soldUnits} unit(s) marked Sold with `dateSold` populated ·
-                      Gross ${committedResult.entry.totalGrossSales.toFixed(2)} · Net Payout $
-                      {committedResult.entry.totalNetPayout.toFixed(2)}.
+                      {committedResult.mode === 'inventory_only'
+                        ? `${committedResult.soldUnits} unit(s) marked Sold with dateSold populated · Existing financial totals left unchanged (no double-counting).`
+                        : committedResult.mode === 'totals_only'
+                          ? `Financial totals saved (Gross $${committedResult.entry.totalGrossSales.toFixed(2)} · Net Payout $${committedResult.entry.totalNetPayout.toFixed(2)}) with zero inventory deducted.`
+                          : `${committedResult.soldUnits} unit(s) marked Sold with dateSold populated · Gross $${committedResult.entry.totalGrossSales.toFixed(2)} · Net Payout $${committedResult.entry.totalNetPayout.toFixed(2)}.`}
                     </p>
                   </div>
                   <div className="flex flex-wrap justify-center gap-2.5">

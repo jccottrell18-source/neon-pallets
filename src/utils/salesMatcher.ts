@@ -1338,3 +1338,59 @@ export function recordReconciledRowFingerprints(
   }
   return bounded;
 }
+
+export type ReconcileCommitMode = 'full' | 'inventory_only' | 'totals_only';
+
+/**
+ * Resolves the `SalesExpenseEntry` to save (or skip) based on the chosen reconciliation commit mode:
+ * - `'full'`: Creates a fresh ledger entry with financial totals and matched counts.
+ * - `'inventory_only'`: Preserves existing financial figures untouched (updates `matchedCount`,
+ *   `itemSalesCount`, and appended `notes` in-place when `existingEntry` exists; returns `undefined`
+ *   when no existing entry is matched so zero financial entry is added).
+ * - `'totals_only'`: Updates financial totals without deducting inventory (reuses `existingEntry.id`
+ *   when present so totals are updated in-place instead of creating a duplicate entry).
+ */
+export function buildLedgerEntryForCommitMode(params: {
+  mode: ReconcileCommitMode;
+  candidateEntry: SalesExpenseEntry;
+  existingEntry?: SalesExpenseEntry;
+  confirmedCount: number;
+  receiptLines: string[];
+}): SalesExpenseEntry | undefined {
+  const { mode, candidateEntry, existingEntry, confirmedCount, receiptLines } = params;
+
+  if (mode === 'inventory_only') {
+    if (!existingEntry) return undefined;
+    const prevNotes = String(existingEntry.notes || '').trim();
+    const addedNotes = receiptLines.join('\n').trim();
+    const mergedNotes = [
+      prevNotes,
+      addedNotes
+        ? `--- Reconciled Sold Items (+${confirmedCount} row${confirmedCount === 1 ? '' : 's'}) ---\n${addedNotes}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return {
+      ...existingEntry,
+      sourceType: 'csv_reconciliation',
+      itemSalesCount: Math.max(
+        Number(existingEntry.itemSalesCount) || 0,
+        Number(candidateEntry.itemSalesCount) || 0
+      ),
+      matchedCount: (Number(existingEntry.matchedCount) || 0) + confirmedCount,
+      notes: mergedNotes,
+    };
+  }
+
+  if (mode === 'totals_only' && existingEntry) {
+    return {
+      ...candidateEntry,
+      id: existingEntry.id,
+      matchedCount: Number(existingEntry.matchedCount) || 0,
+      notes: candidateEntry.notes || existingEntry.notes,
+    };
+  }
+
+  return candidateEntry;
+}

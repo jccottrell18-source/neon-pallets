@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyConfirmedSalesMatches,
+  buildLedgerEntryForCommitMode,
   buildSaleRowFingerprint,
   buildSalesReconciliationBatch,
   checkDuplicateStatement,
@@ -276,5 +277,78 @@ describe('salesMatcher: Trader Bucks CSV parsing, multi-booth isolation & 5-part
     });
     expect(waveCsv).toContain('Booth Rent & VIP Fee,-160.00,');
     expect(waveCsv).not.toContain('Other Operating Expense');
+  });
+
+  it('supports inventory_only and totals_only commit modes without double-counting financials', () => {
+    const existing: SalesExpenseEntry = {
+      id: 'stmt-nov-existing',
+      batchName: "Trader Buck's Monthly Vendor Statement (2026-11)",
+      dateReconciled: '2026-11-01T12:00:00.000Z',
+      sourceType: 'monthly_statement',
+      boothNumber: '713-CRA',
+      statementMonth: '2026-11',
+      totalGrossSales: 843.49,
+      totalCcFees: 24.87,
+      totalConsFees: 54.83,
+      totalCommFees: 0,
+      totalRentExpenses: 155,
+      vipFee: 5,
+      totalOtherExpenses: 0,
+      totalNetPayout: 603.79,
+      itemSalesCount: 0,
+      matchedCount: 0,
+      notes: 'Original summary',
+    };
+
+    const candidate: SalesExpenseEntry = {
+      ...existing,
+      id: 'recon-new-123',
+      sourceType: 'csv_reconciliation',
+      totalGrossSales: 999.99, // intentionally different to prove existing financials stay untouched
+      totalRentExpenses: 0,
+      totalNetPayout: 999.99,
+      itemSalesCount: 26,
+      matchedCount: 23,
+      notes: '1x [WD1680] RIDGID Vac — $125.30',
+    };
+
+    // 1. inventory_only WITH existing entry -> preserves existing ID and all financials verbatim, upgrades matchedCount
+    const invOnlyUpdated = buildLedgerEntryForCommitMode({
+      mode: 'inventory_only',
+      candidateEntry: candidate,
+      existingEntry: existing,
+      confirmedCount: 23,
+      receiptLines: ['1x [WD1680] RIDGID Vac — $125.30'],
+    });
+    expect(invOnlyUpdated?.id).toBe('stmt-nov-existing');
+    expect(invOnlyUpdated?.totalGrossSales).toBe(843.49);
+    expect(invOnlyUpdated?.totalRentExpenses).toBe(155);
+    expect(invOnlyUpdated?.totalNetPayout).toBe(603.79);
+    expect(invOnlyUpdated?.matchedCount).toBe(23);
+    expect(invOnlyUpdated?.itemSalesCount).toBe(26);
+    expect(invOnlyUpdated?.notes).toContain('Original summary');
+    expect(invOnlyUpdated?.notes).toContain('RIDGID Vac');
+
+    // 2. inventory_only WITHOUT existing entry -> skips adding any financial entry
+    const invOnlyNoExisting = buildLedgerEntryForCommitMode({
+      mode: 'inventory_only',
+      candidateEntry: candidate,
+      existingEntry: undefined,
+      confirmedCount: 5,
+      receiptLines: ['1x [WD1680] RIDGID Vac — $125.30'],
+    });
+    expect(invOnlyNoExisting).toBeUndefined();
+
+    // 3. totals_only WITH existing entry -> updates financials in-place reusing existing ID
+    const totalsOnly = buildLedgerEntryForCommitMode({
+      mode: 'totals_only',
+      candidateEntry: candidate,
+      existingEntry: existing,
+      confirmedCount: 0,
+      receiptLines: [],
+    });
+    expect(totalsOnly?.id).toBe('stmt-nov-existing');
+    expect(totalsOnly?.totalGrossSales).toBe(999.99);
+    expect(totalsOnly?.matchedCount).toBe(0);
   });
 });
