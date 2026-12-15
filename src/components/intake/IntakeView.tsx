@@ -43,6 +43,7 @@ import {
   evaluateVideoFrameForInventory,
 } from '../../utils/barcodeDecoder';
 import { calculateWeightedCosts, getPalletLandedCost } from '../../utils/costCalculator';
+import NumericInput from '../layout/NumericInput';
 import {
   compressFileForIntakeSinglePass,
   getRenderableImageSrc,
@@ -1481,13 +1482,11 @@ export default function IntakeView({
 
                     <div className="flex items-center gap-1 text-xs font-mono">
                       <span className="text-slate-400">MSRP</span>
-                      <input
+                      <NumericInput
                         aria-label="Staged MSRP"
-                        type="number"
-                        step="0.01"
+                        min={0}
                         value={it.msrp}
-                        onChange={(e) => {
-                          const m = Number(e.target.value) || 0;
+                        onValueChange={(m) => {
                           setStagedItems((prev) =>
                             prev.map((x) =>
                               x.id === it.id
@@ -1496,27 +1495,26 @@ export default function IntakeView({
                             )
                           );
                         }}
-                        className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-white"
+                        className="w-24 sm:w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-white"
                       />
                     </div>
 
                     <div className="flex items-center gap-1 text-xs font-mono">
                       <span className="text-lime-300">Ask</span>
-                      <input
+                      <NumericInput
                         aria-label="Staged asking price"
-                        type="number"
-                        step="0.01"
+                        min={0}
                         value={it.resaleValue}
-                        onChange={(e) =>
+                        onValueChange={(val) =>
                           setStagedItems((prev) =>
                             prev.map((x) =>
                               x.id === it.id
-                                ? { ...x, resaleValue: Number(e.target.value) || 0 }
+                                ? { ...x, resaleValue: val }
                                 : x
                             )
                           )
                         }
-                        className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-lime-300"
+                        className="w-24 sm:w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-lime-300"
                       />
                     </div>
 

@@ -45,6 +45,7 @@ import {
 } from '../../types';
 import {
   computeBulkRepricePreview,
+  DEFAULT_PROFIT_FLOOR_MULTIPLIER,
   getSelectedFilterKeys,
   isFilterKeySelected,
   matchesMultiBoothFilter,
@@ -91,6 +92,7 @@ import {
   type ReceiptGroupingMode,
 } from '../../utils/receiptSplitHelper';
 import NeonDialog from '../layout/NeonDialog';
+import NumericInput from '../layout/NumericInput';
 
 export interface DashboardViewProps {
   onSelectPallet: (palletId: string) => void;
@@ -155,7 +157,7 @@ export default function DashboardView({
   const [invBulkMode, setInvBulkMode] = useState<boolean>(false);
   const [invPriceRule, setInvPriceRule] = useState<BulkPriceRule>('none');
   const [invPriceValue, setInvPriceValue] = useState<string>('30');
-  const [invRespectCostFloor, setInvRespectCostFloor] = useState<boolean>(false);
+  const [invRespectCostFloor, setInvRespectCostFloor] = useState<boolean>(true);
   const [invBulkTargetBooth, setInvBulkTargetBooth] = useState<string>('');
   const [invBulkTargetStatus, setInvBulkTargetStatus] = useState<string>('');
   const [invBulkTargetPallet, setInvBulkTargetPallet] = useState<string>('');
@@ -602,6 +604,8 @@ export default function DashboardView({
       rule: invPriceRule,
       value: parsedInvPriceValue,
       respectCostFloor: invRespectCostFloor,
+      costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
+      enforceFloorOnManual: invRespectCostFloor,
       manualOverrides: invManualPriceOverrides,
     });
   }, [
@@ -697,6 +701,8 @@ export default function DashboardView({
             rule: invPriceRule,
             value: parsedInvPriceValue,
             respectCostFloor: invRespectCostFloor,
+            costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
+            enforceFloorOnManual: invRespectCostFloor,
             manualOverride: invManualPriceOverrides[item.id],
           }
         );
@@ -2063,14 +2069,17 @@ export default function DashboardView({
                   </select>
 
                   <div className="flex flex-col justify-center gap-1">
-                    <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                    <label
+                      className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer"
+                      title="Hard floor: never price below Cost Paid + 100% profit (2x cost basis)"
+                    >
                       <input
                         type="checkbox"
                         checked={invRespectCostFloor}
                         onChange={(e) => setInvRespectCostFloor(e.target.checked)}
                         className="accent-lime-400"
                       />
-                      <span>Cost-floor guard</span>
+                      <span>Hard floor: 2× cost (+100%)</span>
                     </label>
                     <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
                       <input
@@ -2133,6 +2142,14 @@ export default function DashboardView({
                     <span className="text-rose-400 font-bold inline-flex items-center gap-1">
                       <AlertTriangle size={13} aria-hidden="true" />
                       {invSelectionTotals.belowCostCount} below cost
+                    </span>
+                  ) : invSelectionTotals.floorClampedCount > 0 ? (
+                    <span className="text-lime-300 font-bold">
+                      {invSelectionTotals.floorClampedCount} held at 2× floor
+                    </span>
+                  ) : invSelectionTotals.belowFloorCount > 0 ? (
+                    <span className="text-amber-300 font-bold">
+                      {invSelectionTotals.belowFloorCount} below 2× floor
                     </span>
                   ) : (
                     <span className="text-slate-400">
@@ -2337,6 +2354,8 @@ export default function DashboardView({
                     rule: isSelected ? invPriceRule : 'none',
                     value: parsedInvPriceValue,
                     respectCostFloor: invRespectCostFloor,
+                    costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
+                    enforceFloorOnManual: invRespectCostFloor,
                     manualOverride: invManualPriceOverrides[item.id],
                   }
                 );
@@ -2436,14 +2455,11 @@ export default function DashboardView({
                           title="Base Cost Basis paid per unit (editable)"
                         >
                           <span className="text-[10px] uppercase text-slate-400">Paid</span>
-                          <input
-                            type="number"
-                            step="0.01"
+                          <NumericInput
                             min={0}
                             aria-label={`Base cost paid for ${item.name}`}
                             value={effectiveCost}
-                            onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value) || 0);
+                            onValueChange={(val) => {
                               setInvManualCostOverrides((prev) => ({ ...prev, [item.id]: val }));
                               if (!selectedInvIds.includes(item.id)) {
                                 setSelectedInvIds((prev) => [...prev, item.id]);
@@ -2466,17 +2482,18 @@ export default function DashboardView({
 
                         <label
                           className="inline-flex items-center gap-1 text-lime-300 font-bold"
-                          title="New repriced asking price (editable)"
+                          title={
+                            preview.floorPrice > 0
+                              ? `New repriced asking price (2× hard floor: ${fmtUsd(preview.floorPrice)})`
+                              : 'New repriced asking price (editable)'
+                          }
                         >
                           <span className="text-[10px] uppercase text-slate-400">New $</span>
-                          <input
-                            type="number"
-                            step="0.01"
+                          <NumericInput
                             min={0}
                             aria-label={`New asking price for ${item.name}`}
                             value={preview.proposedPrice}
-                            onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value) || 0);
+                            onValueChange={(val) => {
                               setInvManualPriceOverrides((prev) => ({ ...prev, [item.id]: val }));
                               if (!selectedInvIds.includes(item.id)) {
                                 setSelectedInvIds((prev) => [...prev, item.id]);
@@ -2485,6 +2502,15 @@ export default function DashboardView({
                             className="w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
                           />
                         </label>
+
+                        {preview.floorClamped && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-cyan-400/20 text-cyan-200 text-[10px] font-bold"
+                            title={`Held at 2× cost basis (${fmtUsd(preview.floorPrice)})`}
+                          >
+                            2× Floor
+                          </span>
+                        )}
 
                         {preview.changed && (
                           <span

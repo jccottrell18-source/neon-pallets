@@ -36,6 +36,7 @@ import {
   type PalletItem,
 } from '../../types';
 import { extractItemBrand } from '../../utils/brandHelper';
+import { getCostProfitFloor } from '../../utils/bulkPriceHelper';
 import {
   applyStatusCogsTransition,
   calculateWeightedCosts,
@@ -62,6 +63,7 @@ import {
 } from '../../utils/labelPdfExporter';
 import { formatBoothOptionLabel, normalizeBoothNumber } from '../../utils/storeDirectory';
 import NeonDialog from '../layout/NeonDialog';
+import NumericInput from '../layout/NumericInput';
 
 export interface ItemDetailsModalProps {
   isOpen: boolean;
@@ -128,6 +130,7 @@ export default function ItemDetailsModal({
   const [splitSoldUnitPrice, setSplitSoldUnitPrice] = useState('0');
 
   const [isSaving, setIsSaving] = useState(false);
+  const [allowBelowProfitFloor, setAllowBelowProfitFloor] = useState(false);
   const [isGeneratingCopy, setIsGeneratingCopy] = useState(false);
   const [isPrintingLabel, setIsPrintingLabel] = useState(false);
   const [copiedKey, setCopiedKey] = useState<'fb' | 'ebay' | null>(null);
@@ -155,6 +158,7 @@ export default function ItemDetailsModal({
     if (!item || !isOpen) return;
     setActiveTab('details');
     setNotice(null);
+    setAllowBelowProfitFloor(false);
     setName(item.name || '');
     setSku(item.sku || '');
     setModelNumber(item.modelNumber || '');
@@ -286,9 +290,20 @@ export default function ItemDetailsModal({
           : null;
 
       const parsedMsrp = Math.max(0, Number(msrp) || 0);
-      const parsedResale = Math.max(0, Number(resaleValue) || 0);
       const parsedCost = Math.max(0, Number(costBasis) || 0);
+      const profitFloor = getCostProfitFloor(parsedCost);
+      let parsedResale = Math.max(0, Number(resaleValue) || 0);
       const parsedQty = Math.max(1, Math.round(Number(quantity) || 1));
+
+      if (!allowBelowProfitFloor && profitFloor > 0 && parsedResale + 0.001 < profitFloor) {
+        setNotice({
+          tone: 'error',
+          text: `Hard Floor active: Asking price ($${parsedResale.toFixed(2)}) is below your 2× Cost floor ($${profitFloor.toFixed(2)} = Cost + 100% profit). Raise Asking Price to at least $${profitFloor.toFixed(2)} or check "Allow below 2× floor" to override.`,
+        });
+        setIsSaving(false);
+        return;
+      }
+      parsedResale = Number(parsedResale.toFixed(2));
 
       const transitioned = applyStatusCogsTransition(item, status, {
         condition,
@@ -819,12 +834,11 @@ export default function ItemDetailsModal({
                 <label htmlFor="item-detail-msrp" className="block text-xs font-semibold text-slate-300 mb-1">
                   MSRP ($)
                 </label>
-                <input
+                <NumericInput
                   id="item-detail-msrp"
-                  type="number"
-                  step="0.01"
-                  value={msrp}
-                  onChange={(e) => setMsrp(e.target.value)}
+                  min={0}
+                  value={Number(msrp) || 0}
+                  onValueChange={(v) => setMsrp(String(v))}
                   className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono tabular-nums text-white focus:border-cyan-400 outline-none"
                 />
               </div>
@@ -832,12 +846,11 @@ export default function ItemDetailsModal({
                 <label htmlFor="item-detail-resale" className="block text-xs font-semibold text-slate-300 mb-1">
                   Asking ($)
                 </label>
-                <input
+                <NumericInput
                   id="item-detail-resale"
-                  type="number"
-                  step="0.01"
-                  value={resaleValue}
-                  onChange={(e) => setResaleValue(e.target.value)}
+                  min={0}
+                  value={Number(resaleValue) || 0}
+                  onValueChange={(v) => setResaleValue(String(v))}
                   className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono tabular-nums text-lime-300 focus:border-cyan-400 outline-none"
                 />
               </div>
@@ -845,12 +858,11 @@ export default function ItemDetailsModal({
                 <label htmlFor="item-detail-cost" className="block text-xs font-semibold text-slate-300 mb-1">
                   COGS / Cost Basis ($)
                 </label>
-                <input
+                <NumericInput
                   id="item-detail-cost"
-                  type="number"
-                  step="0.01"
-                  value={costBasis}
-                  onChange={(e) => setCostBasis(e.target.value)}
+                  min={0}
+                  value={Number(costBasis) || 0}
+                  onValueChange={(v) => setCostBasis(String(v))}
                   className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono tabular-nums text-cyan-300 focus:border-cyan-400 outline-none"
                 />
               </div>
@@ -861,10 +873,12 @@ export default function ItemDetailsModal({
               const savedListed = Number(item.resaleValue) || 0;
               const liveAsking = Math.max(0, Number(resaleValue) || 0);
               const liveCost = Math.max(0, Number(costBasis) || 0);
+              const profitFloor = getCostProfitFloor(liveCost);
               const liveDelta = Number((liveAsking - savedListed).toFixed(2));
               const estProfit = Number((liveAsking - liveCost).toFixed(2));
               const marginPct = liveAsking > 0 ? Math.round((estProfit / liveAsking) * 100) : 0;
               const belowCost = liveCost > 0 && liveAsking < liveCost;
+              const belowProfitFloor = profitFloor > 0 && liveAsking + 0.001 < profitFloor;
               const stuckZeroActive =
                 status === 'Active' &&
                 (unsalvageable || isUnsalvageableCondition(condition));
@@ -875,7 +889,9 @@ export default function ItemDetailsModal({
                     <div>
                       <div className="text-[10px] uppercase text-slate-400">Your Cost Basis</div>
                       <div className="text-sm font-bold text-cyan-300">${liveCost.toFixed(2)}</div>
-                      <div className="text-[10px] text-slate-500">Weighted MSRP share</div>
+                      <div className="text-[10px] text-slate-400">
+                        {profitFloor > 0 ? `2× Floor: $${profitFloor.toFixed(2)}` : 'Weighted MSRP share'}
+                      </div>
                     </div>
                     <div>
                       <div className="text-[10px] uppercase text-slate-400">Current Listed</div>
@@ -907,16 +923,50 @@ export default function ItemDetailsModal({
                       <div className="text-[10px] uppercase text-slate-400">Est. Profit</div>
                       <div
                         className={`text-sm font-bold ${
-                          belowCost ? 'text-rose-400' : 'text-emerald-300'
+                          belowCost
+                            ? 'text-rose-400'
+                            : belowProfitFloor
+                              ? 'text-amber-300'
+                              : 'text-emerald-300'
                         }`}
                       >
                         {estProfit >= 0 ? '+' : '-'}${Math.abs(estProfit).toFixed(2)}
                       </div>
                       <div className="text-[10px] text-slate-500">
-                        {belowCost ? 'Below cost basis!' : `${marginPct}% margin`}
+                        {belowCost
+                          ? 'Below cost basis!'
+                          : belowProfitFloor
+                            ? 'Below 2× floor'
+                            : `${marginPct}% margin`}
                       </div>
                     </div>
                   </div>
+
+                  {belowProfitFloor && (
+                    <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+                      <span>
+                        Below your <strong>2× hard floor (${profitFloor.toFixed(2)})</strong> (Cost + 100% profit).
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setResaleValue(profitFloor.toFixed(2))}
+                          className="px-2.5 py-1 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 font-bold cursor-pointer"
+                        >
+                          Snap to ${profitFloor.toFixed(2)}
+                        </button>
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={allowBelowProfitFloor}
+                            onChange={(e) => setAllowBelowProfitFloor(e.target.checked)}
+                            className="accent-amber-400"
+                          />
+                          <span>Allow below 2× floor</span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
 
                   {stuckZeroActive && (
                     <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
@@ -1028,12 +1078,12 @@ export default function ItemDetailsModal({
               <label htmlFor="item-detail-qty" className="block text-xs font-semibold text-slate-300 mb-1">
                 Quantity
               </label>
-              <input
+              <NumericInput
                 id="item-detail-qty"
-                type="number"
                 min={1}
+                allowDecimal={false}
                 value={quantity}
-                onChange={(e) => setQuantity(Math.max(1, Number(e.target.value) || 1))}
+                onValueChange={(v) => setQuantity(Math.max(1, Math.round(v)))}
                 className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono tabular-nums text-white focus:border-cyan-400 outline-none"
               />
             </div>

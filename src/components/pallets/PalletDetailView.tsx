@@ -38,6 +38,7 @@ import {
   type PalletDocument,
   type PalletItem,
 } from '../../types';
+import { getCostProfitFloor } from '../../utils/bulkPriceHelper';
 import {
   applyStatusCogsTransition,
   calculateSingleItemWeightedCost,
@@ -67,6 +68,7 @@ import {
 import { downloadCsvReport, downloadPdfReport } from '../../utils/reportExporter';
 import { formatBoothOptionLabel, normalizeBoothNumber } from '../../utils/storeDirectory';
 import NeonDialog from '../layout/NeonDialog';
+import NumericInput from '../layout/NumericInput';
 
 export interface PalletDetailViewProps {
   palletId: string;
@@ -158,6 +160,7 @@ export default function PalletDetailView({
   const [bulkEditStatus, setBulkEditStatus] = useState('');
   const [bulkEditBooth, setBulkEditBooth] = useState('');
   const [bulkEditMsrpPct, setBulkEditMsrpPct] = useState('');
+  const [bulkEditHardFloor, setBulkEditHardFloor] = useState(true);
 
   // Photo Search
   const [isPhotoSearching, setIsPhotoSearching] = useState(false);
@@ -505,7 +508,13 @@ export default function PalletDetailView({
           sku: `${baseSku}${getStatusSkuSuffix(nextStatus)}`,
           ...(cleanBooth !== undefined ? { boothNumber: cleanBooth } : {}),
           ...(pct !== null && Number.isFinite(pct)
-            ? { resaleValue: Number(((Number(it.msrp) || 0) * (pct / 100)).toFixed(2)) }
+            ? {
+                resaleValue: (() => {
+                  const rawPrice = Number(((Number(it.msrp) || 0) * (pct / 100)).toFixed(2));
+                  const floor = getCostProfitFloor(Number(it.costBasis) || 0);
+                  return bulkEditHardFloor && floor > 0 && rawPrice < floor ? floor : rawPrice;
+                })(),
+              }
             : {}),
           ...(nextStatus === 'Sold' && it.soldPrice === null
             ? { soldPrice: Number(it.resaleValue) || 0 }
@@ -1095,35 +1104,31 @@ export default function PalletDetailView({
                         </select>
                       </td>
                       <td className="p-1.5">
-                        <input
+                        <NumericInput
                           aria-label={`Quantity for ${it.name}`}
-                          type="number"
                           min={1}
+                          allowDecimal={false}
                           value={row.quantity || 1}
-                          onChange={(e) =>
-                            patchRow({ quantity: Math.max(1, Number(e.target.value) || 1) })
-                          }
+                          onValueChange={(v) => patchRow({ quantity: Math.max(1, Math.round(v)) })}
                           className="w-16 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-white"
                         />
                       </td>
                       <td className="p-1.5">
-                        <input
+                        <NumericInput
                           aria-label={`MSRP for ${it.name}`}
-                          type="number"
-                          step="0.01"
+                          min={0}
                           value={row.msrp}
-                          onChange={(e) => patchRow({ msrp: Number(e.target.value) || 0 })}
-                          className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-white"
+                          onValueChange={(v) => patchRow({ msrp: v })}
+                          className="w-24 sm:w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-white"
                         />
                       </td>
                       <td className="p-1.5">
-                        <input
+                        <NumericInput
                           aria-label={`COGS for ${it.name}`}
-                          type="number"
-                          step="0.01"
+                          min={0}
                           value={row.costBasis}
-                          onChange={(e) => patchRow({ costBasis: Number(e.target.value) || 0 })}
-                          className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-cyan-300"
+                          onValueChange={(v) => patchRow({ costBasis: v })}
+                          className="w-24 sm:w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-cyan-300"
                         />
                       </td>
                       <td className="p-1.5 font-mono text-slate-400 whitespace-nowrap">
@@ -1131,13 +1136,12 @@ export default function PalletDetailView({
                       </td>
                       <td className="p-1.5">
                         <div className="flex items-center gap-1.5">
-                          <input
+                          <NumericInput
                             aria-label={`Asking price for ${it.name}`}
-                            type="number"
-                            step="0.01"
+                            min={0}
                             value={row.resaleValue}
-                            onChange={(e) => patchRow({ resaleValue: Number(e.target.value) || 0 })}
-                            className="w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-lime-300"
+                            onValueChange={(v) => patchRow({ resaleValue: v })}
+                            className="w-24 sm:w-20 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-lime-300"
                           />
                           {Math.abs(delta) >= 0.01 && (
                             <span
@@ -1765,6 +1769,15 @@ export default function PalletDetailView({
               className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono text-white"
             />
           </div>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={bulkEditHardFloor}
+              onChange={(e) => setBulkEditHardFloor(e.target.checked)}
+              className="accent-lime-400"
+            />
+            <span>Hard floor: 2× cost basis (+100% profit minimum)</span>
+          </label>
         </form>
       </NeonDialog>
     </div>

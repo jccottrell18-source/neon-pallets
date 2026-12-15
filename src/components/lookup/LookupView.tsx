@@ -47,6 +47,7 @@ import {
   formatBoothShortLabel,
   normalizeBoothNumber,
 } from '../../utils/storeDirectory';
+import NumericInput from '../layout/NumericInput';
 
 export interface LookupViewProps {
   onOpenItem: (item: PalletItem) => void;
@@ -662,28 +663,22 @@ export default function LookupView({ onOpenItem }: LookupViewProps) {
                     className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-white"
                     placeholder="SKU"
                   />
-                  <input
+                  <NumericInput
                     aria-label="Identified MSRP"
-                    type="number"
-                    step="0.01"
+                    min={0}
                     value={lookupResult.msrp}
-                    onChange={(e) =>
-                      setLookupResult((prev) =>
-                        prev ? { ...prev, msrp: Number(e.target.value) || 0 } : prev
-                      )
+                    onValueChange={(val) =>
+                      setLookupResult((prev) => (prev ? { ...prev, msrp: val } : prev))
                     }
                     className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-white"
                     placeholder="MSRP"
                   />
-                  <input
+                  <NumericInput
                     aria-label="Identified resale value"
-                    type="number"
-                    step="0.01"
+                    min={0}
                     value={lookupResult.resaleValue}
-                    onChange={(e) =>
-                      setLookupResult((prev) =>
-                        prev ? { ...prev, resaleValue: Number(e.target.value) || 0 } : prev
-                      )
+                    onValueChange={(val) =>
+                      setLookupResult((prev) => (prev ? { ...prev, resaleValue: val } : prev))
                     }
                     className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-lime-300"
                     placeholder="Ask $"

@@ -116,17 +116,24 @@ export type BulkPriceRule =
   | 'cost_markup_pct'
   | 'flat_delta';
 
+export const DEFAULT_PROFIT_FLOOR_MULTIPLIER = 2; // Cost + 100% profit (2x cost basis)
+
 export interface BulkPriceOptions {
   rule: BulkPriceRule;
   /** Numeric parameter: e.g. 30 for 30% MSRP, 15 for -15% off, 50 for +50% over cost, -5 for -$5 flat. */
   value: number;
   respectCostFloor?: boolean;
+  /** Floor multiplier when respectCostFloor is true (default 1 for backwards compat, 2 for Cost + 100% profit). */
+  costFloorMultiplier?: number;
+  /** When true alongside respectCostFloor, even manual per-row overrides are clamped to the floor. */
+  enforceFloorOnManual?: boolean;
   /** Optional per-item manual override price (takes precedence over rule). */
   manualOverride?: number;
 }
 
 export interface BulkRepricePreview {
   costBasis: number;
+  floorPrice: number;
   currentListed: number;
   proposedPrice: number;
   delta: number;
@@ -134,6 +141,8 @@ export interface BulkRepricePreview {
   estProfit: number;
   estMarginPct: number;
   belowCost: boolean;
+  belowFloor: boolean;
+  floorClamped: boolean;
   changed: boolean;
 }
 
@@ -142,11 +151,27 @@ export interface BulkRepriceTotals {
   unitCount: number;
   changedCount: number;
   belowCostCount: number;
+  belowFloorCount: number;
+  floorClampedCount: number;
   totalCostBasis: number;
   totalCurrentListed: number;
   totalProposedListed: number;
   totalDelta: number;
   totalEstProfit: number;
+}
+
+/**
+ * Computes the hard profit floor for an item: costBasis * multiplier (default 2x = Cost + 100% profit).
+ * Returns 0 if costBasis <= 0.
+ */
+export function getCostProfitFloor(
+  costBasis: number,
+  multiplier = DEFAULT_PROFIT_FLOOR_MULTIPLIER
+): number {
+  const c = Math.max(0, roundCents(Number(costBasis) || 0));
+  const m = Number.isFinite(multiplier) && multiplier > 0 ? multiplier : DEFAULT_PROFIT_FLOOR_MULTIPLIER;
+  if (c <= 0) return 0;
+  return roundCents(c * m);
 }
 
 function roundCents(n: number): number {
@@ -167,13 +192,25 @@ export function computeBulkRepricePreview(
   const currentListed = Math.max(0, roundCents(Number(item.resaleValue) || 0));
   const msrp = Math.max(0, roundCents(Number(item.msrp) || 0));
   const val = Number.isFinite(options.value) ? options.value : 0;
+  const floorMultiplier =
+    options.costFloorMultiplier !== undefined &&
+    Number.isFinite(options.costFloorMultiplier) &&
+    options.costFloorMultiplier > 0
+      ? options.costFloorMultiplier
+      : 1;
+  const floorPrice = costBasis > 0 ? roundCents(costBasis * floorMultiplier) : 0;
 
   let proposed = currentListed;
+  let floorClamped = false;
   const hasManualOverride =
     options.manualOverride !== undefined && Number.isFinite(options.manualOverride);
 
   if (hasManualOverride) {
     proposed = Math.max(0, roundCents(options.manualOverride!));
+    if (options.respectCostFloor && options.enforceFloorOnManual && floorPrice > 0 && proposed < floorPrice) {
+      proposed = floorPrice;
+      floorClamped = true;
+    }
   } else {
     switch (options.rule) {
       case 'msrp_pct': {
@@ -206,8 +243,9 @@ export function computeBulkRepricePreview(
         break;
     }
 
-    if (options.respectCostFloor && options.rule !== 'none' && costBasis > 0 && proposed < costBasis) {
-      proposed = costBasis;
+    if (options.respectCostFloor && options.rule !== 'none' && floorPrice > 0 && proposed < floorPrice) {
+      proposed = floorPrice;
+      floorClamped = true;
     }
     proposed = Math.max(0, roundCents(proposed));
   }
@@ -217,10 +255,12 @@ export function computeBulkRepricePreview(
   const estProfit = roundCents(proposed - costBasis);
   const estMarginPct = proposed > 0 ? Math.round((estProfit / proposed) * 100) : 0;
   const belowCost = costBasis > 0 && proposed < costBasis;
+  const belowFloor = floorPrice > 0 && proposed + 0.001 < floorPrice;
   const changed = Math.abs(delta) >= 0.01;
 
   return {
     costBasis,
+    floorPrice,
     currentListed,
     proposedPrice: proposed,
     delta,
@@ -228,6 +268,8 @@ export function computeBulkRepricePreview(
     estProfit,
     estMarginPct,
     belowCost,
+    belowFloor,
+    floorClamped,
     changed,
   };
 }
@@ -245,6 +287,8 @@ export function summarizeBulkRepriceSelection(
   let unitCount = 0;
   let changedCount = 0;
   let belowCostCount = 0;
+  let belowFloorCount = 0;
+  let floorClampedCount = 0;
   let totalCostBasis = 0;
   let totalCurrentListed = 0;
   let totalProposedListed = 0;
@@ -255,11 +299,15 @@ export function summarizeBulkRepriceSelection(
       rule: options.rule,
       value: options.value,
       respectCostFloor: options.respectCostFloor,
+      costFloorMultiplier: options.costFloorMultiplier,
+      enforceFloorOnManual: options.enforceFloorOnManual,
       manualOverride: options.manualOverrides?.[item.id],
     });
     unitCount += qty;
     if (preview.changed) changedCount += 1;
     if (preview.belowCost) belowCostCount += 1;
+    if (preview.belowFloor) belowFloorCount += 1;
+    if (preview.floorClamped) floorClampedCount += 1;
     totalCostBasis += preview.costBasis * qty;
     totalCurrentListed += preview.currentListed * qty;
     totalProposedListed += preview.proposedPrice * qty;
@@ -274,6 +322,8 @@ export function summarizeBulkRepriceSelection(
     unitCount,
     changedCount,
     belowCostCount,
+    belowFloorCount,
+    floorClampedCount,
     totalCostBasis,
     totalCurrentListed,
     totalProposedListed,

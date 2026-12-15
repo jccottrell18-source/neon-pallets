@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import { useInventory } from '../../state/InventoryContext';
 import type { PalletItem } from '../../types';
+import { getCostProfitFloor } from '../../utils/bulkPriceHelper';
 import { getRenderableImageSrc, parseImageUrls } from '../../utils/imageUtils';
+import NumericInput from '../layout/NumericInput';
 import {
   formatBoothOptionLabel,
   isItemInBoothScope,
@@ -148,13 +150,18 @@ export default function MarkdownQueueModal({
   }, [qualifyingItems]);
 
   const computeProposedPrice = (item: PalletItem): number => {
+    const cost = Number(item.costBasis) || 0;
+    const profitFloor = getCostProfitFloor(cost);
     if (priceOverrides[item.id] !== undefined && Number.isFinite(priceOverrides[item.id])) {
-      return Math.max(0, Math.round(priceOverrides[item.id] * 100) / 100);
+      let manual = Math.max(0, Math.round(priceOverrides[item.id] * 100) / 100);
+      if (respectCostFloor && profitFloor > 0 && manual < profitFloor) {
+        manual = profitFloor;
+      }
+      return manual;
     }
 
     const current = Number(item.resaleValue) || 0;
     const msrp = Number(item.msrp) || 0;
-    const cost = Number(item.costBasis) || 0;
     const pct = Math.max(0, Math.min(100, parseFloat(customPercent) || 0));
 
     let next = current;
@@ -167,8 +174,8 @@ export default function MarkdownQueueModal({
     else if (strategy === 'custom_off') next = current * (1 - pct / 100);
     else if (strategy === 'custom_msrp') next = msrp > 0 ? msrp * (pct / 100) : current;
 
-    if (respectCostFloor && strategy !== 'manual' && cost > 0 && next < cost) {
-      next = cost;
+    if (respectCostFloor && strategy !== 'manual' && profitFloor > 0 && next < profitFloor) {
+      next = profitFloor;
     }
     return Math.max(0, Math.round(next * 100) / 100);
   };
@@ -416,7 +423,7 @@ export default function MarkdownQueueModal({
                   onChange={(e) => setRespectCostFloor(e.target.checked)}
                   className="accent-lime-400 w-4 h-4"
                 />
-                <span>Cost-floor guard (never price below Cost Basis)</span>
+                <span>Hard floor: 2× cost (+100% profit minimum)</span>
               </label>
               <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer">
                 <input
@@ -519,20 +526,17 @@ export default function MarkdownQueueModal({
                   </span>
                   <label className="inline-flex items-center gap-1 text-lime-300 font-bold">
                     <span className="text-[10px] uppercase text-slate-400">New $</span>
-                    <input
-                      type="number"
-                      step="0.01"
+                    <NumericInput
                       min={0}
                       aria-label={`New asking price for ${item.name}`}
                       value={proposed}
-                      onChange={(e) => {
-                        const val = Math.max(0, Number(e.target.value) || 0);
+                      onValueChange={(val) => {
                         setPriceOverrides((prev) => ({ ...prev, [item.id]: val }));
                         if (!selectedIds.includes(item.id)) {
                           setSelectedIds((prev) => [...prev, item.id]);
                         }
                       }}
-                      className="w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
+                      className="w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
                     />
                   </label>
                   {Math.abs(delta) >= 0.01 && (

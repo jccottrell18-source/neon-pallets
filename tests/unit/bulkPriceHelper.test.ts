@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   computeBulkRepricePreview,
+  DEFAULT_PROFIT_FLOOR_MULTIPLIER,
+  getCostProfitFloor,
   getSelectedFilterKeys,
   isFilterKeySelected,
   matchesMultiBoothFilter,
@@ -10,6 +12,10 @@ import {
   toggleMultiFilterKey,
   UNASSIGNED_BOOTH_FILTER_KEY,
 } from '../../src/utils/bulkPriceHelper';
+import {
+  getInitialNumericFocusDraft,
+  parseNumericInputText,
+} from '../../src/components/layout/NumericInput';
 import { isItemInBoothScope, normalizeBoothNumber } from '../../src/utils/storeDirectory';
 
 describe('bulkPriceHelper', () => {
@@ -199,5 +205,66 @@ describe('bulkPriceHelper', () => {
     expect(
       reconcileSelectionAfterFilterChange([], ['a1', 'a2'], ['a1', 'a2', 'b1'], true)
     ).toEqual([]);
+  });
+
+  it('enforces the Hard 2x Cost (+100% Profit) Floor across bulk rules and manual overrides', () => {
+    expect(DEFAULT_PROFIT_FLOOR_MULTIPLIER).toBe(2);
+    expect(getCostProfitFloor(25)).toBe(50);
+    expect(getCostProfitFloor(0)).toBe(0);
+
+    // Item with $26 cost basis (2x floor = $52), $100 MSRP -> 30% MSRP ($30) gets clamped to $52
+    const clampedRule = computeBulkRepricePreview(
+      { msrp: 100, resaleValue: 70, costBasis: 26 },
+      {
+        rule: 'msrp_pct',
+        value: 30,
+        respectCostFloor: true,
+        costFloorMultiplier: 2,
+      }
+    );
+    expect(clampedRule.floorPrice).toBe(52);
+    expect(clampedRule.proposedPrice).toBe(52);
+    expect(clampedRule.floorClamped).toBe(true);
+    expect(clampedRule.belowFloor).toBe(false);
+    expect(clampedRule.estProfit).toBe(26);
+
+    // Manual override below 2x floor is clamped when enforceFloorOnManual is true
+    const clampedManual = computeBulkRepricePreview(
+      { msrp: 100, resaleValue: 70, costBasis: 26 },
+      {
+        rule: 'none',
+        value: 0,
+        respectCostFloor: true,
+        costFloorMultiplier: 2,
+        enforceFloorOnManual: true,
+        manualOverride: 40,
+      }
+    );
+    expect(clampedManual.proposedPrice).toBe(52);
+    expect(clampedManual.floorClamped).toBe(true);
+
+    // Low-cost item ($6.60 cost -> 2x floor = $13.20) at 30% MSRP ($30) passes cleanly without clamping
+    const lowCost = computeBulkRepricePreview(
+      { msrp: 100, resaleValue: 60, costBasis: 6.6 },
+      {
+        rule: 'msrp_pct',
+        value: 30,
+        respectCostFloor: true,
+        costFloorMultiplier: 2,
+      }
+    );
+    expect(lowCost.proposedPrice).toBe(30);
+    expect(lowCost.floorClamped).toBe(false);
+    expect(lowCost.estProfit).toBe(23.4);
+  });
+
+  it('clears leading zero on focus and parses numeric drafts without sticky-zero bounce', () => {
+    expect(getInitialNumericFocusDraft(0)).toBe('');
+    expect(getInitialNumericFocusDraft(44.7)).toBe('44.7');
+
+    expect(parseNumericInputText('')).toEqual({ cleanedText: '', parsedValue: null });
+    expect(parseNumericInputText('.')).toEqual({ cleanedText: '.', parsedValue: null });
+    expect(parseNumericInputText('25.50')).toEqual({ cleanedText: '25.50', parsedValue: 25.5 });
+    expect(parseNumericInputText('12a.3.4')).toEqual({ cleanedText: '12.34', parsedValue: 12.34 });
   });
 });
