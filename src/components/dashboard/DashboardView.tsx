@@ -155,6 +155,8 @@ export default function DashboardView({
   const [invShowAll, setInvShowAll] = useState<boolean>(false);
   const [selectedInvIds, setSelectedInvIds] = useState<string[]>([]);
   const [invBulkMode, setInvBulkMode] = useState<boolean>(false);
+  const [invBulkPinned, setInvBulkPinned] = useState<boolean>(true);
+  const [invBulkMinimized, setInvBulkMinimized] = useState<boolean>(false);
   const [invPriceRule, setInvPriceRule] = useState<BulkPriceRule>('none');
   const [invPriceValue, setInvPriceValue] = useState<string>('30');
   const [invRespectCostFloor, setInvRespectCostFloor] = useState<boolean>(true);
@@ -1903,38 +1905,122 @@ export default function DashboardView({
             </div>
           )}
 
-          {/* Inline Bulk Edit & Live Price Comparison Bar (never navigates away from Master Register) */}
+          {/* Pinned Sticky Collapsible Inline Bulk Edit & Live Cost Comparison Dock */}
           {(invBulkMode || selectedInventoryItems.length > 0) && (
             <section
               aria-label="Inline bulk edit controls"
-              className="rounded-2xl border border-amber-400/40 bg-[#121a30] p-3.5 sm:p-4 space-y-3 text-xs shadow-lg shadow-black/30"
+              className={`${
+                invBulkPinned
+                  ? 'sticky top-[calc(3.5rem+max(0.5rem,env(safe-area-inset-top,0px)))] z-20 max-h-[45dvh] sm:max-h-[62dvh] overflow-y-auto shadow-2xl shadow-black/60'
+                  : 'shadow-lg shadow-black/30'
+              } rounded-2xl border border-amber-400/50 bg-[#121a30]/95 backdrop-blur-md p-3 sm:p-3.5 space-y-2.5 text-xs`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <SlidersHorizontal size={15} className="text-amber-300 shrink-0" aria-hidden="true" />
-                  <h3 className="text-sm font-extrabold text-white">
-                    Inline Mass Edit &amp; Cost Comparison
+                  <h3 className="text-xs sm:text-sm font-extrabold text-white">
+                    {invBulkMinimized ? 'Bulk Edit' : 'Inline Mass Edit & Cost Comparison'}
                   </h3>
-                  <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 font-mono text-[11px]">
-                    {selectedInventoryItems.length} selected ({invSelectionTotals.unitCount} units)
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 font-mono text-[11px] shrink-0">
+                    {selectedInventoryItems.length} sel ({invSelectionTotals.unitCount}u)
                   </span>
+                  {invBulkMinimized && (
+                    <span className="font-mono text-[11px] tabular-nums text-slate-300 flex flex-wrap items-center gap-2">
+                      <span className="text-cyan-300">
+                        Paid {fmtUsd(invSelectionTotals.totalCostBasis)}
+                      </span>
+                      <span className="text-lime-300 font-bold">
+                        New {fmtUsd(invSelectionTotals.totalProposedListed)}
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          invSelectionTotals.totalEstProfit < 0
+                            ? 'text-rose-400'
+                            : 'text-emerald-300'
+                        }`}
+                      >
+                        {invSelectionTotals.totalEstProfit >= 0 ? '+' : '-'}
+                        {fmtUsd(Math.abs(invSelectionTotals.totalEstProfit))}
+                      </span>
+                    </span>
+                  )}
                 </div>
+
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {invBulkMinimized && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={selectedInventoryItems.length === 0 || invBulkBusy}
+                        onClick={() => void handleApplyMasterBulkEdits(false)}
+                        className="px-2.5 py-1 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-40 text-slate-950 font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {invBulkBusy ? (
+                          <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Check size={12} aria-hidden="true" />
+                        )}
+                        <span>Apply ({selectedInventoryItems.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedInventoryItems.length === 0 || invBulkBusy}
+                        onClick={() => void handleApplyMasterBulkEdits(true)}
+                        className="px-2.5 py-1 rounded-lg bg-lime-400 hover:bg-lime-300 disabled:opacity-40 text-slate-950 font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <QrCode size={12} aria-hidden="true" />
+                        <span>Apply &amp; QR</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setSelectedInvIds(scopedInventory.map((i) => i.id))}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 font-semibold cursor-pointer"
+                    onClick={() => setInvBulkMinimized((m) => !m)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-200 font-bold inline-flex items-center gap-1 cursor-pointer"
                   >
-                    Select All ({scopedInventory.length})
+                    {invBulkMinimized ? (
+                      <>
+                        <ChevronDown size={13} aria-hidden="true" />
+                        <span>Expand Rules</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronUp size={13} aria-hidden="true" />
+                        <span>Compact Bar</span>
+                      </>
+                    )}
                   </button>
-                  {selectedInventoryItems.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedInvIds([])}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 font-semibold cursor-pointer"
-                    >
-                      Clear Selection
-                    </button>
+                  <button
+                    type="button"
+                    onClick={() => setInvBulkPinned((p) => !p)}
+                    title={invBulkPinned ? 'Unpin editor from top' : 'Pin editor to top while scrolling'}
+                    className={`px-2 py-1 rounded-lg font-semibold border cursor-pointer ${
+                      invBulkPinned
+                        ? 'bg-cyan-400/15 border-cyan-400/40 text-cyan-200'
+                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {invBulkPinned ? 'Pinned' : 'Pin Top'}
+                  </button>
+                  {!invBulkMinimized && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedInvIds(scopedInventory.map((i) => i.id))}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 font-semibold cursor-pointer"
+                      >
+                        Select All ({scopedInventory.length})
+                      </button>
+                      {selectedInventoryItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedInvIds([])}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 font-semibold cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </>
                   )}
                   <button
                     type="button"
@@ -1944,14 +2030,17 @@ export default function DashboardView({
                       setInvManualCostOverrides({});
                       setInvPriceRule('none');
                       setInvBulkMode(false);
+                      setInvBulkMinimized(false);
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
+                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
                   >
-                    Close Bulk Edit
+                    Close
                   </button>
                 </div>
               </div>
 
+              {!invBulkMinimized && (
+                <>
               {/* Quick Price Adjustment Presets */}
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2210,6 +2299,8 @@ export default function DashboardView({
                   <span>Delete Selected</span>
                 </button>
               </div>
+                </>
+              )}
             </section>
           )}
 
@@ -2599,52 +2690,90 @@ export default function DashboardView({
                       <div key={familyGroup.family} className="bg-[#0e1526]/40">
                         {/* Product Family Header */}
                         <div className="px-3 sm:px-4 py-2.5 bg-[#15203a] border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setInvCollapsedFamilies((prev) => ({
-                                ...prev,
-                                [familyGroup.family]: !prev[familyGroup.family],
-                              }))
-                            }
-                            aria-expanded={!isCollapsed}
-                            className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer"
-                          >
-                            {isCollapsed ? (
-                              <ChevronDown size={16} className="text-cyan-300 shrink-0" aria-hidden="true" />
-                            ) : (
-                              <ChevronUp size={16} className="text-cyan-300 shrink-0" aria-hidden="true" />
-                            )}
-                            <span className="text-xs sm:text-sm font-extrabold text-white truncate">
-                              {familyGroup.family}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300 shrink-0">
-                              {familyGroup.items.length} · {familyGroup.unitCount}u
-                            </span>
-                            {famSelectedCount > 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-[10px] font-mono text-cyan-200 shrink-0">
-                                {famSelectedCount}/{famIds.length} sel
-                              </span>
-                            )}
-                          </button>
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <button
+                              type="button"
+                              role="checkbox"
+                              aria-checked={allFamSelected}
+                              aria-label={`${allFamSelected ? 'Deselect' : 'Select'} all items in ${familyGroup.family}`}
+                              onClick={() => {
+                                setSelectedInvIds((prev) =>
+                                  allFamSelected
+                                    ? deselectMatchingIds(prev, famIds)
+                                    : selectMatchingIds(prev, famIds)
+                                );
+                                if (!allFamSelected && !invBulkMode) setInvBulkMode(true);
+                              }}
+                              className="p-1 text-slate-300 hover:text-cyan-300 cursor-pointer shrink-0"
+                            >
+                              {allFamSelected ? (
+                                <CheckSquare size={17} className="text-cyan-300" aria-hidden="true" />
+                              ) : (
+                                <Square size={17} aria-hidden="true" />
+                              )}
+                            </button>
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSelectedInvIds((prev) =>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setInvCollapsedFamilies((prev) => ({
+                                  ...prev,
+                                  [familyGroup.family]: !prev[familyGroup.family],
+                                }))
+                              }
+                              aria-expanded={!isCollapsed}
+                              className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer"
+                            >
+                              {isCollapsed ? (
+                                <ChevronDown size={16} className="text-cyan-300 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <ChevronUp size={16} className="text-cyan-300 shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="text-xs sm:text-sm font-extrabold text-white truncate">
+                                {familyGroup.family}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300 shrink-0">
+                                {familyGroup.items.length} · {familyGroup.unitCount}u
+                              </span>
+                              {famSelectedCount > 0 && (
+                                <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-[10px] font-mono text-cyan-200 shrink-0">
+                                  {famSelectedCount}/{famIds.length} sel
+                                </span>
+                              )}
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedInvIds(famIds);
+                                setInvBulkMode(true);
+                              }}
+                              title={`Select ONLY ${familyGroup.family} items for bulk edit`}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold border bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/40 text-amber-200 cursor-pointer shrink-0"
+                            >
+                              Select Only ({famIds.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedInvIds((prev) =>
+                                  allFamSelected
+                                    ? deselectMatchingIds(prev, famIds)
+                                    : selectMatchingIds(prev, famIds)
+                                );
+                                if (!allFamSelected && !invBulkMode) setInvBulkMode(true);
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 ${
                                 allFamSelected
-                                  ? deselectMatchingIds(prev, famIds)
-                                  : selectMatchingIds(prev, famIds)
-                              )
-                            }
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 ${
-                              allFamSelected
-                                ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-400/40 text-rose-200'
-                                : 'bg-cyan-400/15 hover:bg-cyan-400/25 border-cyan-400/40 text-cyan-200'
-                            }`}
-                          >
-                            {allFamSelected ? 'Deselect Family' : 'Select Family'}
-                          </button>
+                                  ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-400/40 text-rose-200'
+                                  : 'bg-cyan-400/15 hover:bg-cyan-400/25 border-cyan-400/40 text-cyan-200'
+                              }`}
+                            >
+                              {allFamSelected ? 'Deselect' : '+ Add All'}
+                            </button>
+                          </div>
                         </div>
 
                         {/* Product Types Nested Inside Family */}
@@ -2661,7 +2790,28 @@ export default function DashboardView({
                               return (
                                 <div key={typeGroup.type}>
                                   <div className="px-3 sm:px-4 py-1.5 bg-slate-900/70 border-b border-slate-800/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                    <div className="flex items-center gap-2 min-w-0">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <button
+                                        type="button"
+                                        role="checkbox"
+                                        aria-checked={allTypeSelected}
+                                        aria-label={`${allTypeSelected ? 'Deselect' : 'Select'} all ${typeGroup.type}`}
+                                        onClick={() => {
+                                          setSelectedInvIds((prev) =>
+                                            allTypeSelected
+                                              ? deselectMatchingIds(prev, typeIds)
+                                              : selectMatchingIds(prev, typeIds)
+                                          );
+                                          if (!allTypeSelected && !invBulkMode) setInvBulkMode(true);
+                                        }}
+                                        className="p-0.5 text-slate-400 hover:text-cyan-300 cursor-pointer shrink-0"
+                                      >
+                                        {allTypeSelected ? (
+                                          <CheckSquare size={15} className="text-cyan-300" aria-hidden="true" />
+                                        ) : (
+                                          <Square size={15} aria-hidden="true" />
+                                        )}
+                                      </button>
                                       <span className="font-bold text-violet-300 truncate">
                                         {typeGroup.type}
                                       </span>
@@ -2669,25 +2819,37 @@ export default function DashboardView({
                                         {typeGroup.items.length} listing{typeGroup.items.length === 1 ? '' : 's'} · {typeGroup.unitCount} unit{typeGroup.unitCount === 1 ? '' : 's'}
                                       </span>
                                     </div>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setSelectedInvIds((prev) =>
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedInvIds(typeIds);
+                                          setInvBulkMode(true);
+                                        }}
+                                        title={`Select ONLY ${typeGroup.type} for bulk edit`}
+                                        className="px-2 py-0.5 rounded-md font-bold bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/35 text-amber-200 cursor-pointer shrink-0"
+                                      >
+                                        Select Only ({typeIds.length})
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedInvIds((prev) =>
+                                            allTypeSelected
+                                              ? deselectMatchingIds(prev, typeIds)
+                                              : selectMatchingIds(prev, typeIds)
+                                          );
+                                          if (!allTypeSelected && !invBulkMode) setInvBulkMode(true);
+                                        }}
+                                        className={`px-2 py-0.5 rounded-md font-bold cursor-pointer shrink-0 ${
                                           allTypeSelected
-                                            ? deselectMatchingIds(prev, typeIds)
-                                            : selectMatchingIds(prev, typeIds)
-                                        )
-                                      }
-                                      className={`px-2 py-0.5 rounded-md font-bold cursor-pointer shrink-0 ${
-                                        allTypeSelected
-                                          ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-200'
-                                          : 'bg-slate-800 hover:bg-slate-700 text-cyan-200'
-                                      }`}
-                                    >
-                                      {allTypeSelected
-                                        ? `Deselect ${typeGroup.type}`
-                                        : `Select ${typeGroup.type}`}
-                                    </button>
+                                            ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-200'
+                                            : 'bg-slate-800 hover:bg-slate-700 text-cyan-200'
+                                        }`}
+                                      >
+                                        {allTypeSelected ? 'Deselect' : '+ Add'}
+                                      </button>
+                                    </div>
                                   </div>
                                   <div className="divide-y divide-slate-800/70">
                                     {typeGroup.items.map(renderInventoryRow)}
