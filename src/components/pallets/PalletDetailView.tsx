@@ -59,6 +59,11 @@ import {
   consolidatePalletDuplicates,
   countConsolidatablePalletDuplicates,
 } from '../../utils/itemGroupingHelper';
+import {
+  deselectMatchingIds,
+  matchesInventorySearch,
+  selectMatchingIds,
+} from '../../utils/productTaxonomy';
 import { downloadCsvReport, downloadPdfReport } from '../../utils/reportExporter';
 import { formatBoothOptionLabel, normalizeBoothNumber } from '../../utils/storeDirectory';
 import NeonDialog from '../layout/NeonDialog';
@@ -187,10 +192,7 @@ export default function PalletDetailView({
 
       if (!q) return true;
       return (
-        it.name.toLowerCase().includes(q) ||
-        it.sku.toLowerCase().includes(q) ||
-        (it.modelNumber || '').toLowerCase().includes(q) ||
-        (it.description || '').toLowerCase().includes(q) ||
+        matchesInventorySearch(it, searchQuery, pallet?.name) ||
         (it.fleaMarketNotes || '').toLowerCase().includes(q)
       );
     });
@@ -892,6 +894,62 @@ export default function PalletDetailView({
           </div>
         </div>
       </div>
+
+      {/* Search-Scoped Select / Deselect Strip */}
+      {searchQuery.trim() && (
+        <div className="rounded-xl border border-cyan-400/40 bg-cyan-400/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="min-w-0 text-cyan-100">
+            <span className="font-bold">
+              {filteredItems.length} match{filteredItems.length === 1 ? '' : 'es'}
+            </span>{' '}
+            for <span className="font-mono text-white">&ldquo;{searchQuery.trim()}&rdquo;</span>
+            <span className="text-cyan-200/90 ml-1.5 font-mono">
+              ({filteredItems.filter((i) => selectedIds.includes(i.id)).length} selected ·{' '}
+              {selectedIds.length} total selected)
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={!filteredItems.some((i) => selectedIds.includes(i.id))}
+              onClick={() =>
+                setSelectedIds((prev) =>
+                  deselectMatchingIds(
+                    prev,
+                    filteredItems.map((i) => i.id)
+                  )
+                )
+              }
+              className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-40 border border-rose-400/45 text-rose-100 font-bold cursor-pointer"
+            >
+              Deselect Matching ({filteredItems.filter((i) => selectedIds.includes(i.id)).length})
+            </button>
+            <button
+              type="button"
+              disabled={filteredItems.every((i) => selectedIds.includes(i.id))}
+              onClick={() =>
+                setSelectedIds((prev) =>
+                  selectMatchingIds(
+                    prev,
+                    filteredItems.map((i) => i.id)
+                  )
+                )
+              }
+              className="px-2.5 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-40 text-slate-950 font-bold cursor-pointer"
+            >
+              Select Matching (
+              {filteredItems.filter((i) => !selectedIds.includes(i.id)).length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+            >
+              Clear Search
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Mass Selection Bar */}
       {selectedIds.length > 0 && (

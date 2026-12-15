@@ -57,6 +57,13 @@ import {
   type MultiFilterSelection,
 } from '../../utils/bulkPriceHelper';
 import {
+  classifyInventoryItem,
+  deselectMatchingIds,
+  groupInventoryByFamilyAndType,
+  matchesInventorySearch,
+  selectMatchingIds,
+} from '../../utils/productTaxonomy';
+import {
   applyStatusCogsTransition,
   calculateWeightedCosts,
   getPalletLandedCost,
@@ -140,6 +147,9 @@ export default function DashboardView({
   const [invSelectedBooths, setInvSelectedBooths] = useState<MultiFilterSelection>('all');
   const [invSelectedPallets, setInvSelectedPallets] = useState<MultiFilterSelection>('all');
   const [invFiltersOpen, setInvFiltersOpen] = useState<boolean>(true);
+  const [invGroupByFamily, setInvGroupByFamily] = useState<boolean>(true);
+  const [invCollapsedFamilies, setInvCollapsedFamilies] = useState<Record<string, boolean>>({});
+  const [invSelectionFilter, setInvSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
   const [invShowAll, setInvShowAll] = useState<boolean>(false);
   const [selectedInvIds, setSelectedInvIds] = useState<string[]>([]);
   const [invBulkMode, setInvBulkMode] = useState<boolean>(false);
@@ -430,25 +440,21 @@ export default function DashboardView({
     [pallets]
   );
 
-  const invBaseItems = useMemo(() => {
-    const q = invSearch.trim().toLowerCase();
+  const invStatusItems = useMemo(() => {
     return items.filter((it) => {
       if (invStatus === 'Stale') {
-        if (it.status !== 'Active' || daysSince(it.dateAdded) < 30) return false;
-      } else if (invStatus !== 'All' && it.status !== invStatus) {
-        return false;
+        return it.status === 'Active' && daysSince(it.dateAdded) >= 30;
       }
-      if (!q) return true;
-      const pName = (palletNameById.get(it.palletId) || '').toLowerCase();
-      return (
-        it.name.toLowerCase().includes(q) ||
-        it.sku.toLowerCase().includes(q) ||
-        (it.modelNumber || '').toLowerCase().includes(q) ||
-        (it.description || '').toLowerCase().includes(q) ||
-        pName.includes(q)
-      );
+      return invStatus === 'All' || it.status === invStatus;
     });
-  }, [items, invSearch, invStatus, palletNameById]);
+  }, [items, invStatus]);
+
+  const invBaseItems = useMemo(() => {
+    if (!invSearch.trim()) return invStatusItems;
+    return invStatusItems.filter((it) =>
+      matchesInventorySearch(it, invSearch, palletNameById.get(it.palletId))
+    );
+  }, [invStatusItems, invSearch, palletNameById]);
 
   const boothFilterOptions = useMemo(() => {
     const opts = stores.map((s) => {
@@ -507,8 +513,10 @@ export default function DashboardView({
     [invSelectedPallets, allPalletFilterKeys]
   );
 
-  const filteredInventory = useMemo(() => {
-    return invBaseItems.filter(
+  // Scoped inventory (Status + Booths + Pallets, WITHOUT search) so searching to deselect
+  // specific items (e.g. flashlights) NEVER drops your remaining selections!
+  const scopedInventory = useMemo(() => {
+    return invStatusItems.filter(
       (it) =>
         matchesMultiBoothFilter(
           it.boothNumber,
@@ -517,14 +525,38 @@ export default function DashboardView({
           isItemInBoothScope
         ) && matchesMultiPalletFilter(it.palletId, invSelectedPallets)
     );
-  }, [invBaseItems, invSelectedBooths, invSelectedPallets]);
+  }, [invStatusItems, invSelectedBooths, invSelectedPallets]);
+
+  const searchMatchedInventory = useMemo(() => {
+    if (!invSearch.trim()) return scopedInventory;
+    return scopedInventory.filter((it) =>
+      matchesInventorySearch(it, invSearch, palletNameById.get(it.palletId))
+    );
+  }, [scopedInventory, invSearch, palletNameById]);
+
+  const selectedInvIdSet = useMemo(() => new Set(selectedInvIds), [selectedInvIds]);
+
+  const filteredInventory = useMemo(() => {
+    if (invSelectionFilter === 'selected') {
+      return searchMatchedInventory.filter((it) => selectedInvIdSet.has(it.id));
+    }
+    if (invSelectionFilter === 'unselected') {
+      return searchMatchedInventory.filter((it) => !selectedInvIdSet.has(it.id));
+    }
+    return searchMatchedInventory;
+  }, [searchMatchedInventory, invSelectionFilter, selectedInvIdSet]);
+
+  const groupedInventory = useMemo(
+    () => groupInventoryByFamilyAndType(filteredInventory),
+    [filteredInventory]
+  );
 
   const updateInvBoothOrPalletFilters = (
     nextBooths: MultiFilterSelection,
     nextPallets: MultiFilterSelection
   ) => {
-    const prevFilteredIds = filteredInventory.map((it) => it.id);
-    const nextFilteredIds = invBaseItems
+    const prevScopedIds = scopedInventory.map((it) => it.id);
+    const nextScopedIds = invStatusItems
       .filter(
         (it) =>
           matchesMultiBoothFilter(
@@ -541,7 +573,7 @@ export default function DashboardView({
 
     if (invBulkMode || selectedInvIds.length > 0) {
       setSelectedInvIds((prev) =>
-        reconcileSelectionAfterFilterChange(prev, prevFilteredIds, nextFilteredIds, invBulkMode)
+        reconcileSelectionAfterFilterChange(prev, prevScopedIds, nextScopedIds, invBulkMode)
       );
     }
   };
@@ -550,9 +582,13 @@ export default function DashboardView({
 
   const selectedInventoryItems = useMemo(() => {
     if (selectedInvIds.length === 0) return [];
-    const idSet = new Set(selectedInvIds);
-    return filteredInventory.filter((it) => idSet.has(it.id));
-  }, [filteredInventory, selectedInvIds]);
+    return scopedInventory.filter((it) => selectedInvIdSet.has(it.id));
+  }, [scopedInventory, selectedInvIds.length, selectedInvIdSet]);
+
+  const selectedInSearchCount = useMemo(
+    () => searchMatchedInventory.filter((it) => selectedInvIdSet.has(it.id)).length,
+    [searchMatchedInventory, selectedInvIdSet]
+  );
 
   const invSelectionTotals = useMemo(() => {
     const effectiveItems = selectedInventoryItems.map((it) => ({
@@ -579,7 +615,7 @@ export default function DashboardView({
 
   const allFilteredInvSelected =
     filteredInventory.length > 0 &&
-    filteredInventory.every((it) => selectedInvIds.includes(it.id));
+    filteredInventory.every((it) => selectedInvIdSet.has(it.id));
 
   const openInlineMasterBulkEdit = (opts: {
     booths?: MultiFilterSelection;
@@ -1586,7 +1622,7 @@ export default function DashboardView({
                 aria-label="Search master inventory"
                 value={invSearch}
                 onChange={(e) => setInvSearch(e.target.value)}
-                placeholder="Search SKU, name, model #, or pallet..."
+                placeholder="Search name, description, type (e.g. flashlight), SKU, or pallet..."
                 className="w-full min-w-0 pl-9 pr-3 py-2.5 rounded-xl bg-[#11182c] border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 outline-none"
               />
             </div>
@@ -1624,6 +1660,61 @@ export default function DashboardView({
               )}
             </button>
           </div>
+
+          {/* Search-Scoped Select / Deselect Action Strip (keeps all other selections intact!) */}
+          {invSearch.trim() && (
+            <div className="rounded-xl border border-cyan-400/40 bg-cyan-400/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0 text-cyan-100">
+                <span className="font-bold">
+                  {searchMatchedInventory.length} match{searchMatchedInventory.length === 1 ? '' : 'es'}
+                </span>{' '}
+                for <span className="font-mono text-white">&ldquo;{invSearch.trim()}&rdquo;</span>
+                <span className="text-cyan-200/90 ml-1.5 font-mono">
+                  ({selectedInSearchCount} selected · {selectedInventoryItems.length} total selected)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={selectedInSearchCount === 0}
+                  onClick={() =>
+                    setSelectedInvIds((prev) =>
+                      deselectMatchingIds(
+                        prev,
+                        searchMatchedInventory.map((i) => i.id)
+                      )
+                    )
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-40 border border-rose-400/45 text-rose-100 font-bold cursor-pointer"
+                >
+                  Deselect Matching ({selectedInSearchCount})
+                </button>
+                <button
+                  type="button"
+                  disabled={searchMatchedInventory.length === selectedInSearchCount}
+                  onClick={() => {
+                    setSelectedInvIds((prev) =>
+                      selectMatchingIds(
+                        prev,
+                        searchMatchedInventory.map((i) => i.id)
+                      )
+                    );
+                    if (!invBulkMode) setInvBulkMode(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-40 text-slate-950 font-bold cursor-pointer"
+                >
+                  Select Matching ({searchMatchedInventory.length - selectedInSearchCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInvSearch('')}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                >
+                  Clear Search
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Multi-Select Booths & Pallets Filter Chips (Select/Deselect Any Subset) */}
           {invFiltersOpen && (
@@ -1825,11 +1916,20 @@ export default function DashboardView({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setSelectedInvIds(filteredInventory.map((i) => i.id))}
+                    onClick={() => setSelectedInvIds(scopedInventory.map((i) => i.id))}
                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 font-semibold cursor-pointer"
                   >
-                    Select All Filtered ({filteredInventory.length})
+                    Select All ({scopedInventory.length})
                   </button>
+                  {selectedInventoryItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedInvIds([])}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 font-semibold cursor-pointer"
+                    >
+                      Clear Selection
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2099,15 +2199,15 @@ export default function DashboardView({
           {/* Inventory List Container */}
           <div className="rounded-2xl border border-slate-800 bg-[#11182c] overflow-hidden">
             <div className="px-3 sm:px-4 py-2.5 border-b border-slate-800 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => {
+                    const visibleIds = filteredInventory.map((i) => i.id);
                     if (allFilteredInvSelected) {
-                      const visibleSet = new Set(filteredInventory.map((i) => i.id));
-                      setSelectedInvIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+                      setSelectedInvIds((prev) => deselectMatchingIds(prev, visibleIds));
                     } else {
-                      setSelectedInvIds(filteredInventory.map((i) => i.id));
+                      setSelectedInvIds((prev) => selectMatchingIds(prev, visibleIds));
                     }
                   }}
                   className="inline-flex items-center gap-1.5 font-bold text-cyan-300 hover:text-cyan-200 cursor-pointer"
@@ -2118,17 +2218,81 @@ export default function DashboardView({
                     <Square size={16} aria-hidden="true" />
                   )}
                   <span>
-                    {allFilteredInvSelected ? 'Deselect All' : 'Select All'} ({filteredInventory.length})
+                    {allFilteredInvSelected
+                      ? invSearch.trim()
+                        ? 'Deselect Shown'
+                        : 'Deselect All'
+                      : invSearch.trim()
+                        ? 'Select Shown'
+                        : 'Select All'}{' '}
+                    ({filteredInventory.length})
                   </span>
                 </button>
-                <span className="text-slate-400 font-mono">
-                  Showing {invShowAll ? filteredInventory.length : Math.min(120, filteredInventory.length)} of{' '}
-                  {filteredInventory.length}
-                </span>
+
+                {/* Selection Filter Pills: All / Selected / Unselected */}
+                <div className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
+                  {(
+                    [
+                      { id: 'all', label: `All (${searchMatchedInventory.length})` },
+                      { id: 'selected', label: `Selected (${selectedInSearchCount})` },
+                      {
+                        id: 'unselected',
+                        label: `Unselected (${searchMatchedInventory.length - selectedInSearchCount})`,
+                      },
+                    ] as const
+                  ).map((pill) => (
+                    <button
+                      key={pill.id}
+                      type="button"
+                      onClick={() => setInvSelectionFilter(pill.id)}
+                      className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                        invSelectionFilter === pill.id
+                          ? 'bg-cyan-400/20 text-cyan-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                {!invShowAll && filteredInventory.length > 120 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setInvGroupByFamily((v) => !v)}
+                  className={`px-2.5 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 border cursor-pointer ${
+                    invGroupByFamily
+                      ? 'bg-cyan-400/15 border-cyan-400/45 text-cyan-200'
+                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Layers size={13} aria-hidden="true" />
+                  <span>{invGroupByFamily ? 'Grouped by Family' : 'Flat List'}</span>
+                </button>
+                {invGroupByFamily && groupedInventory.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allCollapsed = groupedInventory.every(
+                        (g) => invCollapsedFamilies[g.family]
+                      );
+                      if (allCollapsed) {
+                        setInvCollapsedFamilies({});
+                      } else {
+                        const next: Record<string, boolean> = {};
+                        for (const g of groupedInventory) next[g.family] = true;
+                        setInvCollapsedFamilies(next);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold cursor-pointer"
+                  >
+                    {groupedInventory.every((g) => invCollapsedFamilies[g.family])
+                      ? 'Expand All'
+                      : 'Collapse All'}
+                  </button>
+                )}
+                {!invGroupByFamily && !invShowAll && filteredInventory.length > 120 && (
                   <button
                     type="button"
                     onClick={() => setInvShowAll(true)}
@@ -2142,8 +2306,8 @@ export default function DashboardView({
                   onClick={() => {
                     const next = !invBulkMode;
                     setInvBulkMode(next);
-                    if (next && selectedInvIds.length === 0 && filteredInventory.length > 0) {
-                      setSelectedInvIds(filteredInventory.map((i) => i.id));
+                    if (next && selectedInvIds.length === 0 && scopedInventory.length > 0) {
+                      setSelectedInvIds(scopedInventory.map((i) => i.id));
                     }
                   }}
                   className={`px-3 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 border cursor-pointer ${
@@ -2158,10 +2322,10 @@ export default function DashboardView({
               </div>
             </div>
 
-            <div className="divide-y divide-slate-800/80">
-              {(invShowAll ? filteredInventory : filteredInventory.slice(0, 120)).map((item) => {
+            {(() => {
+              const renderInventoryRow = (item: PalletItem) => {
                 const thumb = getRenderableImageSrc(parseImageUrls(item.imageUrl)[0]);
-                const isSelected = selectedInvIds.includes(item.id);
+                const isSelected = selectedInvIdSet.has(item.id);
                 const showInlineCompare = invBulkMode || isSelected;
                 const effectiveCost =
                   invManualCostOverrides[item.id] !== undefined
@@ -2177,6 +2341,7 @@ export default function DashboardView({
                   }
                 );
                 const palletLabel = palletNameById.get(item.palletId);
+                const tax = classifyInventoryItem(item);
 
                 return (
                   <div
@@ -2221,6 +2386,11 @@ export default function DashboardView({
                           <div className="text-sm font-semibold text-white hover:text-cyan-300 truncate">
                             {item.name}
                           </div>
+                          {invSearch.trim() && item.description && (
+                            <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                              {item.description}
+                            </div>
+                          )}
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-400 mt-0.5">
                             <span>{item.sku}</span>
                             <span>·</span>
@@ -2229,6 +2399,12 @@ export default function DashboardView({
                             <span className="text-cyan-300">
                               {normalizeBoothNumber(item.boothNumber) || 'Backstock'}
                             </span>
+                            {!invGroupByFamily && (
+                              <>
+                                <span>·</span>
+                                <span className="text-violet-300">{tax.type}</span>
+                              </>
+                            )}
                             {palletLabel && (
                               <>
                                 <span>·</span>
@@ -2353,25 +2529,154 @@ export default function DashboardView({
                     )}
                   </div>
                 );
-              })}
-              {filteredInventory.length === 0 && (
-                <div className="p-8 text-center text-xs text-slate-400 space-y-1.5">
-                  {selectedBoothKeys.length === 0 ? (
-                    <p>
-                      No booths selected — tap one or more booths above (or click{' '}
-                      <strong className="text-cyan-300">All</strong>) to show inventory.
-                    </p>
-                  ) : selectedPalletKeys.length === 0 ? (
-                    <p>
-                      No pallets selected — tap one or more pallets above (or click{' '}
-                      <strong className="text-lime-300">All</strong>) to show inventory.
-                    </p>
-                  ) : (
-                    <p>No matching inventory records.</p>
-                  )}
+              };
+
+              if (filteredInventory.length === 0) {
+                return (
+                  <div className="p-8 text-center text-xs text-slate-400 space-y-1.5">
+                    {selectedBoothKeys.length === 0 ? (
+                      <p>
+                        No booths selected — tap one or more booths above (or click{' '}
+                        <strong className="text-cyan-300">All</strong>) to show inventory.
+                      </p>
+                    ) : selectedPalletKeys.length === 0 ? (
+                      <p>
+                        No pallets selected — tap one or more pallets above (or click{' '}
+                        <strong className="text-lime-300">All</strong>) to show inventory.
+                      </p>
+                    ) : (
+                      <p>No matching inventory records.</p>
+                    )}
+                  </div>
+                );
+              }
+
+              if (!invGroupByFamily) {
+                return (
+                  <div className="divide-y divide-slate-800/80">
+                    {(invShowAll ? filteredInventory : filteredInventory.slice(0, 120)).map(
+                      renderInventoryRow
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <div className="divide-y divide-slate-800">
+                  {groupedInventory.map((familyGroup) => {
+                    const isCollapsed = Boolean(invCollapsedFamilies[familyGroup.family]);
+                    const famIds = familyGroup.items.map((it) => it.id);
+                    const famSelectedCount = famIds.filter((id) => selectedInvIdSet.has(id)).length;
+                    const allFamSelected = famIds.length > 0 && famSelectedCount === famIds.length;
+
+                    return (
+                      <div key={familyGroup.family} className="bg-[#0e1526]/40">
+                        {/* Product Family Header */}
+                        <div className="px-3 sm:px-4 py-2.5 bg-[#15203a] border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInvCollapsedFamilies((prev) => ({
+                                ...prev,
+                                [familyGroup.family]: !prev[familyGroup.family],
+                              }))
+                            }
+                            aria-expanded={!isCollapsed}
+                            className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer"
+                          >
+                            {isCollapsed ? (
+                              <ChevronDown size={16} className="text-cyan-300 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <ChevronUp size={16} className="text-cyan-300 shrink-0" aria-hidden="true" />
+                            )}
+                            <span className="text-xs sm:text-sm font-extrabold text-white truncate">
+                              {familyGroup.family}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300 shrink-0">
+                              {familyGroup.items.length} · {familyGroup.unitCount}u
+                            </span>
+                            {famSelectedCount > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-[10px] font-mono text-cyan-200 shrink-0">
+                                {famSelectedCount}/{famIds.length} sel
+                              </span>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedInvIds((prev) =>
+                                allFamSelected
+                                  ? deselectMatchingIds(prev, famIds)
+                                  : selectMatchingIds(prev, famIds)
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 ${
+                              allFamSelected
+                                ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-400/40 text-rose-200'
+                                : 'bg-cyan-400/15 hover:bg-cyan-400/25 border-cyan-400/40 text-cyan-200'
+                            }`}
+                          >
+                            {allFamSelected ? 'Deselect Family' : 'Select Family'}
+                          </button>
+                        </div>
+
+                        {/* Product Types Nested Inside Family */}
+                        {!isCollapsed && (
+                          <div className="divide-y divide-slate-800/70">
+                            {familyGroup.types.map((typeGroup) => {
+                              const typeIds = typeGroup.items.map((it) => it.id);
+                              const typeSelectedCount = typeIds.filter((id) =>
+                                selectedInvIdSet.has(id)
+                              ).length;
+                              const allTypeSelected =
+                                typeIds.length > 0 && typeSelectedCount === typeIds.length;
+
+                              return (
+                                <div key={typeGroup.type}>
+                                  <div className="px-3 sm:px-4 py-1.5 bg-slate-900/70 border-b border-slate-800/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span className="font-bold text-violet-300 truncate">
+                                        {typeGroup.type}
+                                      </span>
+                                      <span className="font-mono text-slate-400 shrink-0">
+                                        {typeGroup.items.length} listing{typeGroup.items.length === 1 ? '' : 's'} · {typeGroup.unitCount} unit{typeGroup.unitCount === 1 ? '' : 's'}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedInvIds((prev) =>
+                                          allTypeSelected
+                                            ? deselectMatchingIds(prev, typeIds)
+                                            : selectMatchingIds(prev, typeIds)
+                                        )
+                                      }
+                                      className={`px-2 py-0.5 rounded-md font-bold cursor-pointer shrink-0 ${
+                                        allTypeSelected
+                                          ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-200'
+                                          : 'bg-slate-800 hover:bg-slate-700 text-cyan-200'
+                                      }`}
+                                    >
+                                      {allTypeSelected
+                                        ? `Deselect ${typeGroup.type}`
+                                        : `Select ${typeGroup.type}`}
+                                    </button>
+                                  </div>
+                                  <div className="divide-y divide-slate-800/70">
+                                    {typeGroup.items.map(renderInventoryRow)}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              )}
-            </div>
+              );
+            })()}
           </div>
         </div>
       )}
