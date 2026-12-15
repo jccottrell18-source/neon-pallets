@@ -699,7 +699,7 @@ export default function AuditsView({
         ref={bulkDialogRef}
         aria-labelledby="bulk-audit-notes-title"
         onCancel={() => setBulkEditOpen(false)}
-        className="m-auto w-[min(100vw-1rem,28rem)] max-h-[92dvh] overflow-y-auto rounded-2xl border border-slate-700 bg-[#11182c] text-slate-100 p-5 shadow-2xl overscroll-contain backdrop:bg-slate-950/75 backdrop:overflow-hidden backdrop:overscroll-contain"
+        className="m-auto w-[min(100dvw-1rem,28rem)] max-h-[92dvh] overflow-y-auto rounded-2xl border border-slate-700 bg-[#11182c] text-slate-100 p-5 shadow-2xl overscroll-contain backdrop:bg-slate-950/75 backdrop:overflow-hidden backdrop:overscroll-contain"
       >
         <div className="space-y-4">
           <div className="flex items-center justify-between">
@@ -770,7 +770,7 @@ export default function AuditsView({
         ref={deleteDialogRef}
         aria-labelledby="delete-audit-logs-title"
         onCancel={() => setLogsToDelete(null)}
-        className="m-auto w-[min(100vw-1rem,26rem)] max-h-[92dvh] overflow-y-auto rounded-2xl border border-rose-500/40 bg-[#11182c] text-slate-100 p-5 shadow-2xl overscroll-contain backdrop:bg-slate-950/75 backdrop:overflow-hidden backdrop:overscroll-contain"
+        className="m-auto w-[min(100dvw-1rem,26rem)] max-h-[92dvh] overflow-y-auto rounded-2xl border border-rose-500/40 bg-[#11182c] text-slate-100 p-5 shadow-2xl overscroll-contain backdrop:bg-slate-950/75 backdrop:overflow-hidden backdrop:overscroll-contain"
       >
         <div className="space-y-4">
           <h1 id="delete-audit-logs-title" className="text-base font-bold text-white">

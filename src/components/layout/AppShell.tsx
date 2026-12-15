@@ -89,7 +89,7 @@ export default function AppShell({
     activeView === id || (id === 'dashboard' && activeView === 'pallet');
 
   return (
-    <div className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col bg-[#0b1020] text-slate-100">
+    <div className="min-h-dvh w-full flex flex-col bg-[#0b1020] text-slate-100">
       {/* Skip Link for keyboard navigation */}
       <a
         href="#neon-main-content"

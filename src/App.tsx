@@ -522,52 +522,60 @@ function NeonPalletsRoot() {
         {syncConflict && (
           <div className="space-y-3 text-xs">
             <p className="text-slate-300">{syncConflict.reason}</p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div className="rounded-xl border border-slate-700 bg-slate-900 p-3 space-y-1">
-                <div className="font-bold text-cyan-300">This Device (Local)</div>
-                <div className="font-mono text-white">
-                  {pallets.length} pallet(s) · {items.length} listing(s)
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Left Card: Local Device (Green / Push) */}
+              <div className="min-w-0 rounded-xl border border-lime-400/40 bg-slate-900 p-3.5 flex flex-col justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="font-bold text-lime-300">This Device (Local)</div>
+                  <div className="font-mono text-white">
+                    {pallets.length} pallet(s) · {items.length} listing(s)
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Edited:{' '}
+                    {settings.lastLocalModifiedAt
+                      ? new Date(settings.lastLocalModifiedAt).toLocaleString()
+                      : 'Unsynced changes'}
+                  </div>
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  Edited:{' '}
-                  {settings.lastLocalModifiedAt
-                    ? new Date(settings.lastLocalModifiedAt).toLocaleString()
-                    : 'Unsynced changes'}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleResolveSyncConflict('push')}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <CloudUpload size={15} aria-hidden="true" />
+                  <span>Push This Device</span>
+                </button>
               </div>
-              <div className="rounded-xl border border-slate-700 bg-slate-900 p-3 space-y-1">
-                <div className="font-bold text-lime-300">Google Drive Latest</div>
-                <div className="font-mono text-white truncate" title={syncConflict.remoteEntry.name}>
-                  {syncConflict.remoteEntry.name}
+
+              {/* Right Card: Google Drive Latest (Blue / Pull) */}
+              <div className="min-w-0 rounded-xl border border-cyan-400/40 bg-slate-900 p-3.5 flex flex-col justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="font-bold text-cyan-300">Google Drive Latest</div>
+                  <div
+                    className="font-mono text-white break-all text-[11px] leading-snug"
+                    title={syncConflict.remoteEntry.name}
+                  >
+                    {syncConflict.remoteEntry.name}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Updated:{' '}
+                    {syncConflict.remoteEntry.modifiedTime
+                      ? new Date(syncConflict.remoteEntry.modifiedTime).toLocaleString()
+                      : 'Newer backup'}
+                  </div>
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  Updated:{' '}
-                  {syncConflict.remoteEntry.modifiedTime
-                    ? new Date(syncConflict.remoteEntry.modifiedTime).toLocaleString()
-                    : 'Newer backup'}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleResolveSyncConflict('pull')}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <CloudDownload size={15} aria-hidden="true" />
+                  <span>Pull from Drive</span>
+                </button>
               </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleResolveSyncConflict('pull')}
-                className="px-3.5 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <CloudDownload size={15} aria-hidden="true" />
-                <span>Pull from Drive</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleResolveSyncConflict('push')}
-                className="px-3.5 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <CloudUpload size={15} aria-hidden="true" />
-                <span>Push This Device</span>
-              </button>
             </div>
             <p className="text-[11px] text-slate-400">
-              Safe either way: <strong>Pull</strong> saves a local Safety Snapshot in Settings → Backups first, and <strong>Push</strong> saves a new timestamped file in Drive without deleting older Drive backups.
+              Safe either way: <strong>Push This Device</strong> (green) uploads your local copy as a new timestamped file in Drive, and <strong>Pull from Drive</strong> (blue) saves a local Safety Snapshot in Settings → Backups before loading Drive&apos;s copy.
             </p>
           </div>
         )}

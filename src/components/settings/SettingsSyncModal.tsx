@@ -386,7 +386,7 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
         e.preventDefault();
         onClose();
       }}
-      className="m-auto w-[min(100vw-0.75rem,60rem)] max-h-[94dvh] rounded-2xl border border-cyan-500/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
+      className="m-auto w-[min(100dvw-0.75rem,60rem)] max-h-[94dvh] rounded-2xl border border-cyan-500/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
     >
       <div className="flex flex-col flex-1 min-h-0 h-full min-w-0">
         <header className="px-4 sm:px-6 py-4 bg-[#11182c] border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
@@ -691,12 +691,12 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
                     type="button"
                     disabled={isDriveBusy}
                     onClick={() => void handleDriveSignIn()}
-                    className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-600 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     {isDriveBusy ? (
                       <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                     ) : (
-                      <Cloud className="w-4 h-4" aria-hidden="true" />
+                      <Cloud className="w-4 h-4 text-cyan-300" aria-hidden="true" />
                     )}
                     <span>{driveToken ? 'Reconnect Drive' : 'Sign In with Google'}</span>
                   </button>
@@ -715,9 +715,9 @@ export default function SettingsSyncModal({ isOpen, onClose }: SettingsSyncModal
                     type="button"
                     disabled={isDriveBusy}
                     onClick={() => void handlePullFromDrive()}
-                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <CloudDownload className="w-4 h-4 text-cyan-300" aria-hidden="true" />
+                    <CloudDownload className="w-4 h-4" aria-hidden="true" />
                     <span>Pull Latest Backup</span>
                   </button>
 

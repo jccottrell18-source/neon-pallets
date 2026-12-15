@@ -2273,7 +2273,7 @@ export default function DashboardView({
                                 setSelectedInvIds((prev) => [...prev, item.id]);
                               }
                             }}
-                            className="w-20 px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 text-right outline-none focus:border-cyan-400"
+                            className="w-24 sm:w-20 px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 text-right outline-none focus:border-cyan-400"
                           />
                         </label>
 
@@ -2306,7 +2306,7 @@ export default function DashboardView({
                                 setSelectedInvIds((prev) => [...prev, item.id]);
                               }
                             }}
-                            className="w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
+                            className="w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
                           />
                         </label>
 

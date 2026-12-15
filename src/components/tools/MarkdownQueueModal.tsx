@@ -274,7 +274,7 @@ export default function MarkdownQueueModal({
         e.preventDefault();
         onClose();
       }}
-      className="m-auto w-[min(100vw-0.75rem,68rem)] max-h-[94dvh] rounded-2xl border border-amber-400/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
+      className="m-auto w-[min(100dvw-0.75rem,68rem)] max-h-[94dvh] rounded-2xl border border-amber-400/30 bg-[#0b1020] text-slate-100 p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden"
     >
       <div className="flex flex-col flex-1 min-h-0 h-full min-w-0">
         <header className="px-4 sm:px-6 py-3 sm:py-4 bg-[#11182c] border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">

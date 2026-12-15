@@ -100,7 +100,7 @@ export default function NeonDialog({
       ref={dialogRef}
       aria-labelledby={titleId}
       style={{ overscrollBehavior: 'contain' }}
-      className={`m-auto w-[calc(100vw-0.75rem)] sm:w-full ${maxWidthClass} max-h-[94dvh] rounded-2xl border border-cyan-400/25 bg-[#0f172a] text-slate-100 p-0 shadow-2xl shadow-black/70 backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm overflow-hidden`}
+      className={`m-auto w-[calc(100dvw-0.75rem)] sm:w-full ${maxWidthClass} max-h-[94dvh] rounded-2xl border border-cyan-400/25 bg-[#0f172a] text-slate-100 p-0 shadow-2xl shadow-black/70 backdrop:bg-slate-950/80 backdrop:backdrop-blur-sm backdrop:overflow-hidden backdrop:overscroll-contain overflow-hidden`}
     >
       <div className="flex flex-col flex-1 min-h-0 h-full w-full min-w-0">
         <div className="flex items-start justify-between gap-3 px-4 py-3.5 sm:px-6 border-b border-slate-800 bg-[#11182c] shrink-0 min-w-0">

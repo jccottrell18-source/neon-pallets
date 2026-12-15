@@ -39,8 +39,11 @@ html {
   background-color: var(--neon-bg);
   color: #f1f5f9;
   font-family: var(--font-sans);
+  scroll-padding-top: calc(4rem + env(safe-area-inset-top, 0px));
   scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
   -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 body {
@@ -48,6 +51,15 @@ body {
   margin: 0;
   background-color: var(--neon-bg);
   overflow-wrap: break-word;
+}
+
+@media (pointer: coarse) {
+  /* Keep touch form controls at >=16px so mobile browsers never auto-zoom awkwardly on focus */
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    font-size: max(16px, 1rem);
+  }
 }
 
 img,
@@ -96,12 +108,21 @@ li {
   min-block-size: var(--target-size);
 }
 
-/* Mobile-safe native <dialog> layout so popups never clip or lock scrolling on phones */
+/* Mobile-safe native <dialog> layout so popups never clip, lock scrolling, or block pinch-zoom */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 dialog[open] {
   display: flex;
   flex-direction: column;
-  max-height: calc(100dvh - 1rem);
-  max-width: calc(100vw - 0.75rem);
+  max-block-size: calc(100dvh - 1rem);
+  max-inline-size: calc(100dvw - 0.75rem);
   margin: auto;
   overflow: hidden;
   --target-size: 36px;
@@ -115,7 +136,8 @@ dialog[open] > div {
 
 dialog [class*="overflow-y-auto"] {
   -webkit-overflow-scrolling: touch;
-  touch-action: pan-y;
+  /* Explicitly allow pinch-zoom alongside vertical scrolling on touch screens */
+  touch-action: pan-y pinch-zoom;
 }
 
 .touch-target {
