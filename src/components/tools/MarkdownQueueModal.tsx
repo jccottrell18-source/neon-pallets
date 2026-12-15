@@ -5,6 +5,7 @@ import {
   CheckSquare,
   Clock,
   Printer,
+  RotateCcw,
   Search,
   Square,
   Store,
@@ -153,11 +154,7 @@ export default function MarkdownQueueModal({
     const cost = Number(item.costBasis) || 0;
     const profitFloor = getCostProfitFloor(cost);
     if (priceOverrides[item.id] !== undefined && Number.isFinite(priceOverrides[item.id])) {
-      let manual = Math.max(0, Math.round(priceOverrides[item.id] * 100) / 100);
-      if (respectCostFloor && profitFloor > 0 && manual < profitFloor) {
-        manual = profitFloor;
-      }
-      return manual;
+      return Math.max(0, Math.round(priceOverrides[item.id] * 100) / 100);
     }
 
     const current = Number(item.resaleValue) || 0;
@@ -208,6 +205,9 @@ export default function MarkdownQueueModal({
       .map((item) => {
         const proposed = computeProposedPrice(item);
         const cost = Number(item.costBasis) || 0;
+        const floorPrice = getCostProfitFloor(cost);
+        const isManualOverride =
+          priceOverrides[item.id] !== undefined && Number.isFinite(priceOverrides[item.id]);
         return {
           item,
           qty: Math.max(1, Number(item.quantity) || 1),
@@ -215,6 +215,9 @@ export default function MarkdownQueueModal({
           current: Number(item.resaleValue) || 0,
           proposed,
           cost,
+          floorPrice,
+          isManualOverride,
+          belowFloor: floorPrice > 0 && proposed + 0.001 < floorPrice,
           belowCost: cost > 0 && proposed < cost,
         };
       });
@@ -242,6 +245,22 @@ export default function MarkdownQueueModal({
 
   const handleApply = async (reprintTags: boolean) => {
     if (selectedRows.length === 0 || isApplying) return;
+    const manualBelowFloor = selectedRows.filter((r) => r.isManualOverride && r.belowFloor);
+    if (respectCostFloor && manualBelowFloor.length > 0) {
+      const examples = manualBelowFloor
+        .slice(0, 3)
+        .map(
+          (r) =>
+            `• ${r.item.name}: $${r.proposed.toFixed(2)} (2× floor $${r.floorPrice.toFixed(2)})`
+        )
+        .join('\n');
+      const extraLine =
+        manualBelowFloor.length > 3 ? `\n…and ${manualBelowFloor.length - 3} more item(s).` : '';
+      const confirmed = window.confirm(
+        `${manualBelowFloor.length} manual price override(s) are below your 2× Cost (+100% profit) hard floor:\n\n${examples}${extraLine}\n\nClick OK to explicitly override the 2× floor and save these prices, or Cancel to adjust them.`
+      );
+      if (!confirmed) return;
+    }
     setIsApplying(true);
     try {
       await createSnapshot(`Before Markdown (${selectedRows.length} items)`, false);
@@ -388,7 +407,6 @@ export default function MarkdownQueueModal({
                   type="button"
                   onClick={() => {
                     setStrategy(opt.id);
-                    setPriceOverrides({});
                   }}
                   className={`px-2.5 py-1.5 rounded-xl font-bold border cursor-pointer ${
                     strategy === opt.id
@@ -434,6 +452,18 @@ export default function MarkdownQueueModal({
                 />
                 <span>Append tag note ({getNoteText()})</span>
               </label>
+              {Object.keys(priceOverrides).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPriceOverrides({})}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-400/15 border border-violet-400/40 text-violet-200 font-mono text-[11px] hover:text-white cursor-pointer"
+                  title="Reset all manual price overrides back to the selected rule"
+                >
+                  <span>{Object.keys(priceOverrides).length} manual</span>
+                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                  <span>Reset</span>
+                </button>
+              )}
             </div>
 
             {qualifyingItems.length > 0 && (
@@ -461,11 +491,15 @@ export default function MarkdownQueueModal({
             const checked = selectedIds.includes(item.id);
             const days = getDaysInStock(item);
             const cost = Number(item.costBasis) || 0;
+            const floorPrice = getCostProfitFloor(cost);
             const current = Number(item.resaleValue) || 0;
+            const hasManualOverride =
+              priceOverrides[item.id] !== undefined && Number.isFinite(priceOverrides[item.id]);
             const proposed = computeProposedPrice(item);
             const delta = Number((proposed - current).toFixed(2));
             const margin = proposed - cost;
             const belowCost = cost > 0 && proposed < cost;
+            const belowFloor = floorPrice > 0 && proposed + 0.001 < floorPrice;
             const pal = pallets.find((p) => p.id === item.palletId);
             const imgSrc = getRenderableImageSrc(parseImageUrls(item.imageUrl)[0]);
             const boothNorm = normalizeBoothNumber(item.boothNumber);
@@ -528,17 +562,67 @@ export default function MarkdownQueueModal({
                     <span className="text-[10px] uppercase text-slate-400">New $</span>
                     <NumericInput
                       min={0}
+                      blurOnEnter
                       aria-label={`New asking price for ${item.name}`}
                       value={proposed}
                       onValueChange={(val) => {
                         setPriceOverrides((prev) => ({ ...prev, [item.id]: val }));
-                        if (!selectedIds.includes(item.id)) {
-                          setSelectedIds((prev) => [...prev, item.id]);
-                        }
+                        setSelectedIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
                       }}
-                      className="w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
+                      onEmptyBlur={() => {
+                        setPriceOverrides((prev) => {
+                          if (prev[item.id] === undefined) return prev;
+                          const next = { ...prev };
+                          delete next[item.id];
+                          return next;
+                        });
+                      }}
+                      className={`w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border font-bold text-right outline-none focus:border-cyan-400 ${
+                        hasManualOverride && belowFloor
+                          ? 'border-amber-400/80 ring-1 ring-amber-400/35 text-amber-200'
+                          : hasManualOverride
+                            ? 'border-violet-400/80 ring-1 ring-violet-400/35 text-violet-200'
+                            : 'border-slate-700 text-lime-300'
+                      }`}
                     />
                   </label>
+                  {hasManualOverride && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPriceOverrides((prev) => {
+                          const next = { ...prev };
+                          delete next[item.id];
+                          return next;
+                        });
+                      }}
+                      aria-label={`Reset manual price for ${item.name}`}
+                      title="Manual override active — click to reset back to markdown rule"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-200 text-[10px] font-bold cursor-pointer"
+                    >
+                      <span>Manual</span>
+                      <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  {hasManualOverride && belowFloor && floorPrice > 0 && (
+                    <span className="inline-flex items-center gap-1">
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200 text-[10px] font-bold"
+                        title={`Below 2× cost floor ($${floorPrice.toFixed(2)})`}
+                      >
+                        Below 2× (${floorPrice.toFixed(2)})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPriceOverrides((prev) => ({ ...prev, [item.id]: floorPrice }));
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-cyan-400/20 hover:bg-cyan-400/30 border border-cyan-400/40 text-cyan-200 text-[10px] font-bold cursor-pointer"
+                      >
+                        Use 2×
+                      </button>
+                    </span>
+                  )}
                   {Math.abs(delta) >= 0.01 && (
                     <span
                       className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${

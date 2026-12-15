@@ -1,4 +1,11 @@
-import { useEffect, useState, type FocusEvent, type InputHTMLAttributes } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FocusEvent,
+  type InputHTMLAttributes,
+  type KeyboardEvent,
+} from 'react';
 
 export interface NumericInputProps
   extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange'> {
@@ -9,6 +16,10 @@ export interface NumericInputProps
   allowDecimal?: boolean;
   /** Value passed to onValueChange if the user leaves the field empty on blur (default: min ?? 0). */
   emptyFallback?: number;
+  /** Optional handler invoked when the user explicitly clears the field to empty and blurs (e.g. reset a manual override back to rule). */
+  onEmptyBlur?: () => void;
+  /** When true, pressing Enter blurs the input to commit inline edits immediately. */
+  blurOnEnter?: boolean;
 }
 
 /**
@@ -75,13 +86,17 @@ export default function NumericInput({
   max,
   allowDecimal = true,
   emptyFallback,
+  onEmptyBlur,
+  blurOnEnter = false,
   placeholder,
   onFocus,
   onBlur,
+  onKeyDown,
   ...rest
 }: NumericInputProps) {
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState<string>('');
+  const dirtyRef = useRef(false);
   const fallbackVal = emptyFallback ?? (min !== undefined && min > 0 ? min : 0);
 
   useEffect(() => {
@@ -92,6 +107,7 @@ export default function NumericInput({
 
   const handleFocus = (e: FocusEvent<HTMLInputElement>) => {
     const initial = getInitialNumericFocusDraft(value, true);
+    dirtyRef.current = false;
     setFocused(true);
     setDraft(initial);
     const input = e.currentTarget;
@@ -108,16 +124,35 @@ export default function NumericInput({
   };
 
   const handleBlur = (e: FocusEvent<HTMLInputElement>) => {
+    const wasDirty = dirtyRef.current;
+    dirtyRef.current = false;
     setFocused(false);
-    const { parsedValue } = parseNumericInputText(draft, { min, max, allowDecimal });
-    if (parsedValue === null) {
-      onValueChange(fallbackVal);
-      setDraft(String(fallbackVal));
+    if (wasDirty) {
+      const { parsedValue } = parseNumericInputText(draft, { min, max, allowDecimal });
+      if (parsedValue === null) {
+        if (onEmptyBlur) {
+          onEmptyBlur();
+          setDraft(Number.isFinite(value) ? String(value) : String(fallbackVal));
+        } else {
+          onValueChange(fallbackVal);
+          setDraft(String(fallbackVal));
+        }
+      } else {
+        onValueChange(parsedValue);
+        setDraft(String(parsedValue));
+      }
     } else {
-      onValueChange(parsedValue);
-      setDraft(String(parsedValue));
+      setDraft(Number.isFinite(value) ? String(value) : String(fallbackVal));
     }
     onBlur?.(e);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (blurOnEnter && e.key === 'Enter') {
+      e.preventDefault();
+      e.currentTarget.blur();
+    }
+    onKeyDown?.(e);
   };
 
   const displayValue = focused
@@ -136,7 +171,9 @@ export default function NumericInput({
       value={displayValue}
       onFocus={handleFocus}
       onBlur={handleBlur}
+      onKeyDown={handleKeyDown}
       onChange={(e) => {
+        dirtyRef.current = true;
         const { cleanedText, parsedValue } = parseNumericInputText(e.target.value, {
           min,
           max,
@@ -145,7 +182,7 @@ export default function NumericInput({
         setDraft(cleanedText);
         if (parsedValue !== null) {
           onValueChange(parsedValue);
-        } else if (cleanedText === '') {
+        } else if (cleanedText === '' && !onEmptyBlur) {
           onValueChange(fallbackVal);
         }
       }}

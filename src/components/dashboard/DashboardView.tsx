@@ -17,6 +17,7 @@ import {
   QrCode,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Split,
@@ -607,7 +608,7 @@ export default function DashboardView({
       value: parsedInvPriceValue,
       respectCostFloor: invRespectCostFloor,
       costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
-      enforceFloorOnManual: invRespectCostFloor,
+      enforceFloorOnManual: false,
       manualOverrides: invManualPriceOverrides,
     });
   }, [
@@ -669,6 +670,47 @@ export default function DashboardView({
 
   const handleApplyMasterBulkEdits = async (openTagPrintAfter = false) => {
     if (selectedInventoryItems.length === 0 || invBulkBusy) return;
+
+    const computedEntries = selectedInventoryItems.map((item) => {
+      const overriddenCost = invManualCostOverrides[item.id];
+      const effectiveCost =
+        overriddenCost !== undefined && Number.isFinite(overriddenCost)
+          ? Math.max(0, Number(overriddenCost.toFixed(2)))
+          : Number(item.costBasis) || 0;
+
+      const preview = computeBulkRepricePreview(
+        { ...item, costBasis: effectiveCost },
+        {
+          rule: invPriceRule,
+          value: parsedInvPriceValue,
+          respectCostFloor: invRespectCostFloor,
+          costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
+          enforceFloorOnManual: false,
+          manualOverride: invManualPriceOverrides[item.id],
+        }
+      );
+      return { item, effectiveCost, preview };
+    });
+
+    const manualBelowFloor = computedEntries.filter(
+      (entry) => entry.preview.isManualOverride && entry.preview.belowFloor
+    );
+    if (invRespectCostFloor && manualBelowFloor.length > 0) {
+      const examples = manualBelowFloor
+        .slice(0, 3)
+        .map(
+          (e) =>
+            `• ${e.item.name}: ${fmtUsd(e.preview.proposedPrice)} (2× floor ${fmtUsd(e.preview.floorPrice)})`
+        )
+        .join('\n');
+      const extraLine =
+        manualBelowFloor.length > 3 ? `\n…and ${manualBelowFloor.length - 3} more item(s).` : '';
+      const confirmed = window.confirm(
+        `${manualBelowFloor.length} manual price override(s) are below your 2× Cost (+100% profit) hard floor:\n\n${examples}${extraLine}\n\nClick OK to explicitly override the 2× floor and save these prices, or Cancel to adjust them.`
+      );
+      if (!confirmed) return;
+    }
+
     setInvBulkBusy(true);
     setInvBulkNotice(null);
     try {
@@ -689,26 +731,9 @@ export default function DashboardView({
 
       const affectedPalletsForCogs = new Set<string>();
       const updatedList: PalletItem[] = [];
+      let repricedCount = 0;
 
-      for (const item of selectedInventoryItems) {
-        const overriddenCost = invManualCostOverrides[item.id];
-        const effectiveCost =
-          overriddenCost !== undefined && Number.isFinite(overriddenCost)
-            ? Math.max(0, Number(overriddenCost.toFixed(2)))
-            : Number(item.costBasis) || 0;
-
-        const preview = computeBulkRepricePreview(
-          { ...item, costBasis: effectiveCost },
-          {
-            rule: invPriceRule,
-            value: parsedInvPriceValue,
-            respectCostFloor: invRespectCostFloor,
-            costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
-            enforceFloorOnManual: invRespectCostFloor,
-            manualOverride: invManualPriceOverrides[item.id],
-          }
-        );
-
+      for (const { item, effectiveCost, preview } of computedEntries) {
         const nextStatus = (invBulkTargetStatus || item.status) as ItemStatus;
         const transitioned = applyStatusCogsTransition(item, nextStatus);
         const baseSku = getBaseSku(item.sku);
@@ -718,6 +743,7 @@ export default function DashboardView({
             : item.sku;
 
         const priceChanged = preview.changed;
+        if (priceChanged) repricedCount += 1;
         let nextRow: PalletItem = {
           ...item,
           sku: nextSku,
@@ -789,8 +815,8 @@ export default function DashboardView({
       setInvBulkNotice({
         tone: 'info',
         text: `Updated ${updatedList.length} item(s)${
-          invSelectionTotals.changedCount > 0 && invQueueNeedsQr
-            ? ` (${invSelectionTotals.changedCount} repriced & queued in Needs QR)`
+          repricedCount > 0 && invQueueNeedsQr
+            ? ` (${repricedCount} repriced & queued in Needs QR)`
             : ''
         }. Safety Snapshot saved automatically.`,
       });
@@ -1924,6 +1950,20 @@ export default function DashboardView({
                   <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 font-mono text-[11px] shrink-0">
                     {selectedInventoryItems.length} sel ({invSelectionTotals.unitCount}u)
                   </span>
+                  {Object.keys(invManualPriceOverrides).length > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-400/15 border border-violet-400/40 text-violet-200 font-mono text-[11px] shrink-0">
+                      <span>{Object.keys(invManualPriceOverrides).length} manual</span>
+                      <button
+                        type="button"
+                        onClick={() => setInvManualPriceOverrides({})}
+                        title="Reset all manual price overrides back to the bulk rule"
+                        className="inline-flex items-center gap-0.5 text-violet-100 hover:text-white underline cursor-pointer ml-0.5"
+                      >
+                        <RotateCcw size={10} aria-hidden="true" />
+                        <span>Reset</span>
+                      </button>
+                    </span>
+                  )}
                   {invBulkMinimized && (
                     <span className="font-mono text-[11px] tabular-nums text-slate-300 flex flex-wrap items-center gap-2">
                       <span className="text-cyan-300">
@@ -2067,7 +2107,6 @@ export default function DashboardView({
                         onClick={() => {
                           setInvPriceRule(preset.id);
                           setInvPriceValue(preset.val);
-                          setInvManualPriceOverrides({});
                         }}
                         className={`px-2.5 py-1.5 rounded-xl font-bold border cursor-pointer ${
                           active
@@ -2089,7 +2128,6 @@ export default function DashboardView({
                       value={invPriceRule}
                       onChange={(e) => {
                         setInvPriceRule(e.target.value as BulkPriceRule);
-                        setInvManualPriceOverrides({});
                       }}
                       className="flex-1 min-w-0 rounded-xl bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-white"
                     >
@@ -2108,7 +2146,6 @@ export default function DashboardView({
                         value={invPriceValue}
                         onChange={(e) => {
                           setInvPriceValue(e.target.value);
-                          setInvManualPriceOverrides({});
                         }}
                         className="w-16 rounded-xl bg-slate-900 border border-cyan-400/50 px-2 py-1.5 font-mono text-white text-right"
                       />
@@ -2232,13 +2269,15 @@ export default function DashboardView({
                       <AlertTriangle size={13} aria-hidden="true" />
                       {invSelectionTotals.belowCostCount} below cost
                     </span>
+                  ) : invSelectionTotals.belowFloorCount > 0 ? (
+                    <span className="text-amber-300 font-bold inline-flex items-center gap-1">
+                      <AlertTriangle size={13} aria-hidden="true" />
+                      {invSelectionTotals.belowFloorCount}{' '}
+                      {invRespectCostFloor ? 'manual below 2×' : 'below 2× floor'}
+                    </span>
                   ) : invSelectionTotals.floorClampedCount > 0 ? (
                     <span className="text-lime-300 font-bold">
                       {invSelectionTotals.floorClampedCount} held at 2× floor
-                    </span>
-                  ) : invSelectionTotals.belowFloorCount > 0 ? (
-                    <span className="text-amber-300 font-bold">
-                      {invSelectionTotals.belowFloorCount} below 2× floor
                     </span>
                   ) : (
                     <span className="text-slate-400">
@@ -2446,7 +2485,7 @@ export default function DashboardView({
                     value: parsedInvPriceValue,
                     respectCostFloor: invRespectCostFloor,
                     costFloorMultiplier: DEFAULT_PROFIT_FLOOR_MULTIPLIER,
-                    enforceFloorOnManual: invRespectCostFloor,
+                    enforceFloorOnManual: false,
                     manualOverride: invManualPriceOverrides[item.id],
                   }
                 );
@@ -2548,13 +2587,22 @@ export default function DashboardView({
                           <span className="text-[10px] uppercase text-slate-400">Paid</span>
                           <NumericInput
                             min={0}
+                            blurOnEnter
                             aria-label={`Base cost paid for ${item.name}`}
                             value={effectiveCost}
                             onValueChange={(val) => {
                               setInvManualCostOverrides((prev) => ({ ...prev, [item.id]: val }));
-                              if (!selectedInvIds.includes(item.id)) {
-                                setSelectedInvIds((prev) => [...prev, item.id]);
-                              }
+                              setSelectedInvIds((prev) =>
+                                prev.includes(item.id) ? prev : [...prev, item.id]
+                              );
+                            }}
+                            onEmptyBlur={() => {
+                              setInvManualCostOverrides((prev) => {
+                                if (prev[item.id] === undefined) return prev;
+                                const next = { ...prev };
+                                delete next[item.id];
+                                return next;
+                              });
                             }}
                             className="w-24 sm:w-20 px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 text-right outline-none focus:border-cyan-400"
                           />
@@ -2575,24 +2623,82 @@ export default function DashboardView({
                           className="inline-flex items-center gap-1 text-lime-300 font-bold"
                           title={
                             preview.floorPrice > 0
-                              ? `New repriced asking price (2× hard floor: ${fmtUsd(preview.floorPrice)})`
-                              : 'New repriced asking price (editable)'
+                              ? `New repriced asking price (2× floor: ${fmtUsd(preview.floorPrice)}; manual edits stick — clear to reset to rule)`
+                              : 'New repriced asking price (editable; manual edits stick)'
                           }
                         >
                           <span className="text-[10px] uppercase text-slate-400">New $</span>
                           <NumericInput
                             min={0}
+                            blurOnEnter
                             aria-label={`New asking price for ${item.name}`}
                             value={preview.proposedPrice}
                             onValueChange={(val) => {
                               setInvManualPriceOverrides((prev) => ({ ...prev, [item.id]: val }));
-                              if (!selectedInvIds.includes(item.id)) {
-                                setSelectedInvIds((prev) => [...prev, item.id]);
-                              }
+                              setSelectedInvIds((prev) =>
+                                prev.includes(item.id) ? prev : [...prev, item.id]
+                              );
                             }}
-                            className="w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-lime-300 font-bold text-right outline-none focus:border-cyan-400"
+                            onEmptyBlur={() => {
+                              setInvManualPriceOverrides((prev) => {
+                                if (prev[item.id] === undefined) return prev;
+                                const next = { ...prev };
+                                delete next[item.id];
+                                return next;
+                              });
+                            }}
+                            className={`w-24 sm:w-20 px-2 py-1 rounded-lg bg-slate-900 border font-bold text-right outline-none focus:border-cyan-400 ${
+                              preview.isManualOverride && preview.belowFloor
+                                ? 'border-amber-400/80 ring-1 ring-amber-400/35 text-amber-200'
+                                : preview.isManualOverride
+                                  ? 'border-violet-400/80 ring-1 ring-violet-400/35 text-violet-200'
+                                  : 'border-slate-700 text-lime-300'
+                            }`}
                           />
                         </label>
+
+                        {preview.isManualOverride && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInvManualPriceOverrides((prev) => {
+                                const next = { ...prev };
+                                delete next[item.id];
+                                return next;
+                              });
+                            }}
+                            aria-label={`Reset manual price for ${item.name}`}
+                            title="Manual override active — click to reset back to bulk rule"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-200 text-[10px] font-bold cursor-pointer"
+                          >
+                            <span>Manual</span>
+                            <RotateCcw size={10} aria-hidden="true" />
+                          </button>
+                        )}
+
+                        {preview.isManualOverride && preview.belowFloor && preview.floorPrice > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200 text-[10px] font-bold"
+                              title={`Below 2× cost floor (${fmtUsd(preview.floorPrice)})`}
+                            >
+                              Below 2× ({fmtUsd(preview.floorPrice)})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInvManualPriceOverrides((prev) => ({
+                                  ...prev,
+                                  [item.id]: preview.floorPrice,
+                                }));
+                              }}
+                              title={`Set to 2× cost floor (${fmtUsd(preview.floorPrice)})`}
+                              className="px-1.5 py-0.5 rounded bg-cyan-400/20 hover:bg-cyan-400/30 border border-cyan-400/40 text-cyan-200 text-[10px] font-bold cursor-pointer"
+                            >
+                              Use 2×
+                            </button>
+                          </span>
+                        )}
 
                         {preview.floorClamped && (
                           <span

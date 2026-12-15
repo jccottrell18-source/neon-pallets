@@ -255,7 +255,74 @@ describe('bulkPriceHelper', () => {
     );
     expect(lowCost.proposedPrice).toBe(30);
     expect(lowCost.floorClamped).toBe(false);
+    expect(lowCost.isManualOverride).toBe(false);
     expect(lowCost.estProfit).toBe(23.4);
+  });
+
+  it('keeps manual inline overrides sticky alongside 30% MSRP rule with 2x floor warning metadata', () => {
+    const items = [
+      { id: 'rule-clamped', msrp: 100, resaleValue: 70, costBasis: 26, quantity: 1 },
+      { id: 'manual-above', msrp: 200, resaleValue: 120, costBasis: 25, quantity: 1 },
+      { id: 'manual-below', msrp: 200, resaleValue: 120, costBasis: 40, quantity: 1 },
+    ];
+
+    // Rule-priced item below 2x floor ($30 < $52) still clamps to $52
+    const rulePreview = computeBulkRepricePreview(items[0], {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: true,
+      costFloorMultiplier: 2,
+      enforceFloorOnManual: false,
+    });
+    expect(rulePreview.proposedPrice).toBe(52);
+    expect(rulePreview.floorClamped).toBe(true);
+    expect(rulePreview.isManualOverride).toBe(false);
+
+    // Manual override above 2x floor ($75 >= $50) sticks cleanly
+    const manualAbove = computeBulkRepricePreview(items[1], {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: true,
+      costFloorMultiplier: 2,
+      enforceFloorOnManual: false,
+      manualOverride: 75,
+    });
+    expect(manualAbove.proposedPrice).toBe(75);
+    expect(manualAbove.isManualOverride).toBe(true);
+    expect(manualAbove.floorClamped).toBe(false);
+    expect(manualAbove.belowFloor).toBe(false);
+
+    // Manual override below 2x floor ($55 < $80) sticks instead of silently snapping back,
+    // while flagging belowFloor so the UI warns and asks explicit confirmation on Apply.
+    const manualBelow = computeBulkRepricePreview(items[2], {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: true,
+      costFloorMultiplier: 2,
+      enforceFloorOnManual: false,
+      manualOverride: 55,
+    });
+    expect(manualBelow.proposedPrice).toBe(55);
+    expect(manualBelow.isManualOverride).toBe(true);
+    expect(manualBelow.floorClamped).toBe(false);
+    expect(manualBelow.belowFloor).toBe(true);
+    expect(manualBelow.floorPrice).toBe(80);
+
+    const totals = summarizeBulkRepriceSelection(items, {
+      rule: 'msrp_pct',
+      value: 30,
+      respectCostFloor: true,
+      costFloorMultiplier: 2,
+      enforceFloorOnManual: false,
+      manualOverrides: {
+        'manual-above': 75,
+        'manual-below': 55,
+      },
+    });
+    expect(totals.manualOverrideCount).toBe(2);
+    expect(totals.floorClampedCount).toBe(1);
+    expect(totals.belowFloorCount).toBe(1);
+    expect(totals.totalProposedListed).toBe(182); // 52 + 75 + 55
   });
 
   it('clears leading zero on focus and parses numeric drafts without sticky-zero bounce', () => {

@@ -143,6 +143,7 @@ export interface BulkRepricePreview {
   belowCost: boolean;
   belowFloor: boolean;
   floorClamped: boolean;
+  isManualOverride: boolean;
   changed: boolean;
 }
 
@@ -153,6 +154,7 @@ export interface BulkRepriceTotals {
   belowCostCount: number;
   belowFloorCount: number;
   floorClampedCount: number;
+  manualOverrideCount: number;
   totalCostBasis: number;
   totalCurrentListed: number;
   totalProposedListed: number;
@@ -270,6 +272,7 @@ export function computeBulkRepricePreview(
     belowCost,
     belowFloor,
     floorClamped,
+    isManualOverride: hasManualOverride,
     changed,
   };
 }
@@ -289,6 +292,7 @@ export function summarizeBulkRepriceSelection(
   let belowCostCount = 0;
   let belowFloorCount = 0;
   let floorClampedCount = 0;
+  let manualOverrideCount = 0;
   let totalCostBasis = 0;
   let totalCurrentListed = 0;
   let totalProposedListed = 0;
@@ -308,6 +312,7 @@ export function summarizeBulkRepriceSelection(
     if (preview.belowCost) belowCostCount += 1;
     if (preview.belowFloor) belowFloorCount += 1;
     if (preview.floorClamped) floorClampedCount += 1;
+    if (preview.isManualOverride) manualOverrideCount += 1;
     totalCostBasis += preview.costBasis * qty;
     totalCurrentListed += preview.currentListed * qty;
     totalProposedListed += preview.proposedPrice * qty;
@@ -324,6 +329,7 @@ export function summarizeBulkRepriceSelection(
     belowCostCount,
     belowFloorCount,
     floorClampedCount,
+    manualOverrideCount,
     totalCostBasis,
     totalCurrentListed,
     totalProposedListed,
