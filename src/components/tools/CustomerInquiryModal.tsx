@@ -3,23 +3,46 @@ import {
   ArrowLeft,
   Check,
   ClipboardPaste,
+  Code2,
   Copy,
+  Download,
   ExternalLink,
+  Globe,
+  KeyRound,
+  Layers,
+  Loader2,
   MapPin,
   MessageSquare,
   Package,
+  RefreshCw,
   Search,
   Share2,
   Sparkles,
   Store,
   Tag,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { useInventory } from '../../state/InventoryContext';
-import type { PalletItem, StoreLocation } from '../../types';
-import { getRenderableImageSrc, parseImageUrls, sanitizeExternalUrl } from '../../utils/imageUtils';
-import { normalizeBoothNumber, parseBoothKey } from '../../utils/storeDirectory';
+import { sanitizeExternalUrl } from '../../utils/imageUtils';
+import {
+  buildPublicCatalogPayload,
+  buildPublicEmbedUrl,
+  buildWordPressEmbedHtml,
+  compressCatalogImageForWeb,
+  DEFAULT_PUBLIC_CATALOG_REPO,
+  DEFAULT_STOREFRONT_NAME,
+  loadGitHubPublishToken,
+  loadPublicCatalogPrefs,
+  parsePublishedCatalogJson,
+  publishCatalogToGitHub,
+  sanitizeItemForPublicCatalog,
+  saveGitHubPublishToken,
+  savePublicCatalogPrefs,
+  type PublicCatalogItem,
+  type PublicCatalogPayload,
+} from '../../utils/publicCatalog';
 
 export interface CustomerInquiryModalProps {
   isOpen: boolean;
@@ -28,6 +51,7 @@ export interface CustomerInquiryModalProps {
 
 export interface PublicCustomerCatalogProps {
   onExitCatalog?: () => void;
+  embedMode?: boolean;
 }
 
 export type FriendlyLocationFilter =
@@ -36,20 +60,7 @@ export type FriendlyLocationFilter =
   | 'Lafayette'
   | 'Local Pickup';
 
-interface PublicCatalogItem {
-  id: string;
-  name: string;
-  description: string;
-  modelNumber: string;
-  condition: string;
-  resaleValue: number;
-  quantity: number;
-  imageUrl: string;
-  boothNumber: string;
-  location: string;
-  storeSubtitle: string;
-  facebookUrl: string;
-}
+type CatalogSortMode = 'name' | 'price_asc' | 'price_desc';
 
 const CATALOG_SYNONYM_GROUPS: string[][] = [
   ['knife', 'knives', 'blade', 'blades', 'cutter', 'cutters', 'utility knife'],
@@ -60,6 +71,10 @@ const CATALOG_SYNONYM_GROUPS: string[][] = [
   ['grinder', 'grinders', 'cut-off', 'cutoff'],
   ['vac', 'vacuum', 'shop vac'],
   ['drill', 'driver', 'impact'],
+  ['chainsaw', 'chain saw', 'pole saw'],
+  ['mower', 'lawn mower', 'trimmer', 'weed eater', 'edger'],
+  ['battery', 'batteries', 'charger', 'pack'],
+  ['light', 'flashlight', 'lantern', 'work light', 'floodlight'],
 ];
 
 export function expandCatalogSearchToken(rawToken: string): string[] {
@@ -83,91 +98,30 @@ export function expandCatalogSearchToken(rawToken: string): string[] {
   return Array.from(variants);
 }
 
-function resolveFriendlyLocation(
-  boothNumber: string | undefined,
-  stores: StoreLocation[]
-): { location: string; storeSubtitle: string } {
-  const norm = normalizeBoothNumber(boothNumber);
-  const parsed = parseBoothKey(norm);
-  const match = norm
-    ? stores.find((s) => normalizeBoothNumber(s.boothNumber).toLowerCase() === norm.toLowerCase())
-    : undefined;
-
-  const combined = `${norm} ${parsed.locationCode} ${match?.storeName || ''} ${match?.address || ''}`.toLowerCase();
-  if (combined.includes('lafayette') || parsed.locationCode === 'LAF') {
-    return {
-      location: 'Lafayette',
-      storeSubtitle: match?.storeName || "Trader Buck's — Lafayette",
-    };
-  }
-  if (
-    combined.includes('crawfordsville') ||
-    parsed.locationCode === 'CRA' ||
-    norm === '713-CRA' ||
-    norm === '713'
-  ) {
-    return {
-      location: 'Crawfordsville',
-      storeSubtitle: match?.storeName || "Trader Buck's — Crawfordsville",
-    };
-  }
-  if (match) {
-    return {
-      location: match.storeName || `Booth #${match.boothNumber}`,
-      storeSubtitle: match.address || match.storeName || `Booth #${match.boothNumber}`,
-    };
-  }
-  return {
-    location: 'Local Pickup',
-    storeSubtitle: 'Local Pickup Available',
-  };
+function getSafeFeedUrlFromQuery(): string {
+  if (typeof window === 'undefined') return '';
+  const raw = (new URLSearchParams(window.location.search).get('feed') || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('./') || raw.startsWith('/')) return raw;
+  const safe = sanitizeExternalUrl(raw);
+  return safe && safe.startsWith('https://') ? safe : '';
 }
 
-/**
- * Strictly strips private wholesale fields (costBasis, palletId, soldPrice, auditNotes,
- * fleaMarketNotes, policeReport*) so only buyer-safe fields exist.
- */
-function sanitizeToPublicCatalogItem(
-  item: PalletItem,
-  stores: StoreLocation[]
-): PublicCatalogItem | null {
-  if (item.status !== 'Active') return null;
-  const qty = Math.max(0, Number(item.quantity) || 0);
-  if (qty <= 0 || !item.name?.trim()) return null;
-
-  const { location, storeSubtitle } = resolveFriendlyLocation(item.boothNumber, stores);
-  const firstImg = getRenderableImageSrc(parseImageUrls(item.imageUrl)[0]);
-
-  return {
-    id: item.id,
-    name: item.name.trim(),
-    description: (item.description || '').trim(),
-    modelNumber: (item.modelNumber || '').trim(),
-    condition: (item.condition || 'New').trim(),
-    resaleValue: Math.max(0, Number(item.resaleValue) || 0),
-    quantity: qty,
-    imageUrl: firstImg,
-    boothNumber: normalizeBoothNumber(item.boothNumber),
-    location,
-    storeSubtitle,
-    facebookUrl: (item.facebookUrl || '').trim(),
-  };
+function formatUpdatedDate(iso: string | undefined): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-function buildPublicCatalogUrl(storeSlug?: string): string {
-  if (typeof window === 'undefined') {
-    return storeSlug ? `?catalog=1&store=${storeSlug}` : '?catalog=1';
-  }
-  const url = new URL(window.location.href);
-  url.searchParams.set('catalog', '1');
-  if (storeSlug) url.searchParams.set('store', storeSlug);
-  else url.searchParams.delete('store');
-  return url.toString();
-}
-
-export function PublicCustomerCatalog({ onExitCatalog }: PublicCustomerCatalogProps) {
-  const { items, stores, settings } = useInventory();
+export function PublicCustomerCatalog({
+  onExitCatalog,
+  embedMode = false,
+}: PublicCustomerCatalogProps) {
+  const { items, stores, settings, isHydrated } = useInventory();
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sortBy, setSortBy] = useState<CatalogSortMode>('name');
+  const [familyFilter, setFamilyFilter] = useState<string>('All Categories');
   const [locationFilter, setLocationFilter] = useState<string>(() => {
     if (typeof window === 'undefined') return 'All Locations';
     const s = (new URLSearchParams(window.location.search).get('store') || '').toLowerCase();
@@ -176,194 +130,425 @@ export function PublicCustomerCatalog({ onExitCatalog }: PublicCustomerCatalogPr
     if (s === 'pickup' || s === 'local') return 'Local Pickup';
     return 'All Locations';
   });
+  const [hideBackstockFromUrl] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('hidebackstock') === '1';
+  });
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const catalogItems = useMemo(() => {
+  // Remote published catalog feed (loaded automatically in WordPress embed mode OR on customers' browsers)
+  const [remotePayload, setRemotePayload] = useState<PublicCatalogPayload | null>(null);
+  const [remoteLoading, setRemoteLoading] = useState<boolean>(embedMode);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+
+  const localCatalogItems = useMemo(() => {
     const out: PublicCatalogItem[] = [];
     for (const raw of items) {
-      const clean = sanitizeToPublicCatalogItem(raw, stores);
+      const clean = sanitizeItemForPublicCatalog(raw, stores, {
+        hideBackstock: hideBackstockFromUrl,
+      });
       if (clean) out.push(clean);
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
-  }, [items, stores]);
+  }, [items, stores, hideBackstockFromUrl]);
+
+  const explicitFeedUrl = useMemo(() => getSafeFeedUrlFromQuery(), []);
+  const shouldUseRemoteFeed =
+    embedMode || Boolean(explicitFeedUrl) || (isHydrated && localCatalogItems.length === 0);
+
+  const fetchPublishedFeed = useCallback(async () => {
+    setRemoteLoading(true);
+    setRemoteError(null);
+    try {
+      const baseFeed = explicitFeedUrl || './catalog.json';
+      const sep = baseFeed.includes('?') ? '&' : '?';
+      // 1-minute cache bucket so shoppers get fast loads and fresh publishes within ~60s
+      const res = await fetch(`${baseFeed}${sep}v=${Math.floor(Date.now() / 60_000)}`, {
+        cache: 'no-cache',
+      });
+      if (!res.ok) {
+        throw new Error(`Catalog feed unavailable (${res.status})`);
+      }
+      const json = (await res.json()) as unknown;
+      const parsed = parsePublishedCatalogJson(json);
+      if (!parsed) {
+        throw new Error('Published catalog file is invalid.');
+      }
+      setRemotePayload(parsed);
+    } catch (err) {
+      setRemoteError(
+        err instanceof Error ? err.message : 'Unable to load published inventory catalog right now.'
+      );
+    } finally {
+      setRemoteLoading(false);
+    }
+  }, [explicitFeedUrl]);
+
+  useEffect(() => {
+    if (!shouldUseRemoteFeed) return;
+    void fetchPublishedFeed();
+  }, [shouldUseRemoteFeed, fetchPublishedFeed]);
+
+  const catalogItems = useMemo(() => {
+    const source = shouldUseRemoteFeed ? remotePayload?.items || [] : localCatalogItems;
+    if (!hideBackstockFromUrl) return source;
+    return source.filter((it) => it.location !== 'Local Pickup');
+  }, [shouldUseRemoteFeed, remotePayload, localCatalogItems, hideBackstockFromUrl]);
+
+  const storefrontName = useMemo(() => {
+    if (shouldUseRemoteFeed && remotePayload?.businessName) {
+      return remotePayload.businessName;
+    }
+    const name = settings.businessName?.trim();
+    if (name && name.toLowerCase() !== 'neon pallets') return name;
+    return DEFAULT_STOREFRONT_NAME;
+  }, [shouldUseRemoteFeed, remotePayload?.businessName, settings.businessName]);
+
+  const totalAvailableUnits = useMemo(
+    () => catalogItems.reduce((sum, it) => sum + Math.max(1, it.quantity), 0),
+    [catalogItems]
+  );
 
   const locationOptions = useMemo(() => {
-    const set = new Set<string>(['All Locations', 'Crawfordsville', 'Lafayette', 'Local Pickup']);
-    catalogItems.forEach((it) => set.add(it.location));
-    return Array.from(set);
-  }, [catalogItems]);
+    const counts = new Map<string, number>();
+    for (const it of catalogItems) {
+      counts.set(it.location, (counts.get(it.location) || 0) + 1);
+    }
+    const ordered: Array<{ label: string; count: number }> = [
+      { label: 'All Locations', count: catalogItems.length },
+    ];
+    for (const preferred of ['Crawfordsville', 'Lafayette', 'Local Pickup']) {
+      const c = counts.get(preferred) || 0;
+      if (c > 0 || locationFilter === preferred) {
+        ordered.push({ label: preferred, count: c });
+        counts.delete(preferred);
+      }
+    }
+    for (const [loc, c] of Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+      ordered.push({ label: loc, count: c });
+    }
+    return ordered;
+  }, [catalogItems, locationFilter]);
+
+  const familyOptions = useMemo(() => {
+    const scoped =
+      locationFilter === 'All Locations'
+        ? catalogItems
+        : catalogItems.filter((it) => it.location === locationFilter);
+    const counts = new Map<string, number>();
+    for (const it of scoped) {
+      const fam = it.family || 'Other / General';
+      counts.set(fam, (counts.get(fam) || 0) + 1);
+    }
+    return [
+      { label: 'All Categories', count: scoped.length },
+      ...Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([label, count]) => ({ label, count })),
+    ];
+  }, [catalogItems, locationFilter]);
 
   const filtered = useMemo(() => {
     const tokens = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return catalogItems.filter((it) => {
+    const matched = catalogItems.filter((it) => {
       if (locationFilter !== 'All Locations' && it.location !== locationFilter) return false;
+      if (familyFilter !== 'All Categories' && (it.family || 'Other / General') !== familyFilter) {
+        return false;
+      }
       if (tokens.length === 0) return true;
-      const hay = `${it.name} ${it.modelNumber} ${it.description} ${it.condition} ${it.location}`.toLowerCase();
-      return tokens.every((tok) =>
-        expandCatalogSearchToken(tok).some((v) => hay.includes(v))
-      );
+      const hay =
+        `${it.name} ${it.modelNumber} ${it.description} ${it.condition} ${it.location} ${it.storeSubtitle} ${it.family} ${it.type}`.toLowerCase();
+      return tokens.every((tok) => expandCatalogSearchToken(tok).some((v) => hay.includes(v)));
     });
-  }, [catalogItems, searchQuery, locationFilter]);
+
+    if (sortBy === 'price_asc') {
+      return [...matched].sort((a, b) => {
+        const pa = a.resaleValue > 0 ? a.resaleValue : Number.MAX_SAFE_INTEGER;
+        const pb = b.resaleValue > 0 ? b.resaleValue : Number.MAX_SAFE_INTEGER;
+        return pa - pb || a.name.localeCompare(b.name);
+      });
+    }
+    if (sortBy === 'price_desc') {
+      return [...matched].sort((a, b) => b.resaleValue - a.resaleValue || a.name.localeCompare(b.name));
+    }
+    return [...matched].sort((a, b) => a.name.localeCompare(b.name));
+  }, [catalogItems, searchQuery, locationFilter, familyFilter, sortBy]);
+
+  // Never expose an Exit button into the admin app when embedded or viewing published public feed
+  const showExitButton = Boolean(onExitCatalog) && !embedMode && !shouldUseRemoteFeed;
+  const updatedLabel = formatUpdatedDate(remotePayload?.publishedAt);
 
   return (
     <div className="min-h-dvh bg-[#0b1020] text-slate-100">
       <header className="bg-[#11182c] border-b border-slate-800 px-4 sm:px-6 py-4">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="text-xs font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
-              <Store className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{settings.businessName || 'Neon Pallets'} · Live Available Stock</span>
+          <div className="min-w-0">
+            <div className="text-xs font-bold uppercase tracking-wider text-cyan-300 flex flex-wrap items-center gap-1.5">
+              <Store className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{storefrontName} · In-Stock Inventory</span>
+              {updatedLabel && (
+                <span className="text-[11px] font-normal normal-case text-slate-400">
+                  · Updated {updatedLabel}
+                </span>
+              )}
             </div>
-            <h1 className="text-2xl font-bold text-white mt-0.5">
+            <h1 className="text-xl sm:text-2xl font-bold text-white mt-0.5 truncate">
               {locationFilter === 'All Locations'
-                ? 'Customer Inventory Catalog'
+                ? 'Available Tools & Wholesale Stock'
                 : `${locationFilter} — Available Stock`}
             </h1>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="px-3 py-1.5 rounded-full bg-lime-500/15 border border-lime-400/30 text-lime-300 text-xs font-bold">
-              {catalogItems.length} Items In Stock
+              {catalogItems.length} Active Item{catalogItems.length === 1 ? '' : 's'} ·{' '}
+              {totalAvailableUnits} Units
             </span>
-            {onExitCatalog && (
+            {showExitButton && (
               <button
                 type="button"
                 onClick={onExitCatalog}
                 className="touch-target px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-                <span>Exit Catalog</span>
+                <span>Exit Preview</span>
               </button>
             )}
           </div>
         </div>
       </header>
 
-      <div className="sticky top-0 z-20 bg-[#0b1020]/95 backdrop-blur border-b border-slate-800 px-4 sm:px-6 py-3">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row gap-3 md:items-center justify-between">
+      <div className="sticky top-0 z-20 bg-[#0b1020]/95 backdrop-blur border-b border-slate-800 px-4 sm:px-6 py-3 space-y-2.5">
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row gap-2.5 md:items-center justify-between">
           <div className="relative flex-1 max-w-xl">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+            <Search
+              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search tools, model #, brand, or condition..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
+              placeholder="Search tools, brand, model #, category, or store..."
+              aria-label="Search available inventory"
+              className="w-full pl-9 pr-9 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder:text-slate-500"
             />
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {locationOptions.map((loc) => (
+            {searchQuery && (
               <button
-                key={loc}
                 type="button"
-                onClick={() => setLocationFilter(loc)}
-                className={`px-3 py-1.5 rounded-full text-xs font-bold border cursor-pointer ${
-                  locationFilter === loc
-                    ? 'bg-cyan-500 text-slate-950 border-cyan-400'
-                    : 'bg-slate-900 text-slate-300 border-slate-700'
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by store location">
+              {locationOptions.map((loc) => (
+                <button
+                  key={loc.label}
+                  type="button"
+                  onClick={() => {
+                    setLocationFilter(loc.label);
+                    setFamilyFilter('All Categories');
+                  }}
+                  className={`px-3 py-1.5 rounded-full text-xs font-bold border cursor-pointer transition-colors ${
+                    locationFilter === loc.label
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-400'
+                      : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                  }`}
+                >
+                  {loc.label} <span className="opacity-75">({loc.count})</span>
+                </button>
+              ))}
+            </div>
+
+            <select
+              aria-label="Sort inventory"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as CatalogSortMode)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+            >
+              <option value="name">Sort: A–Z</option>
+              <option value="price_asc">Price: Low → High</option>
+              <option value="price_desc">Price: High → Low</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Category / Product Family Filter Bar */}
+        {familyOptions.length > 2 && (
+          <div className="max-w-7xl mx-auto flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <Layers className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-0.5" aria-hidden="true" />
+            {familyOptions.map((fam) => (
+              <button
+                key={fam.label}
+                type="button"
+                onClick={() => setFamilyFilter(fam.label)}
+                className={`flex-none px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer whitespace-nowrap ${
+                  familyFilter === fam.label
+                    ? 'bg-violet-500/25 border-violet-400 text-violet-100'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {loc}
+                {fam.label} ({fam.count})
               </button>
             ))}
           </div>
-        </div>
+        )}
       </div>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
-        {filtered.length === 0 ? (
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-5">
+        {remoteLoading && catalogItems.length === 0 ? (
           <div className="neon-panel rounded-2xl p-12 text-center space-y-2">
+            <Loader2 className="w-8 h-8 text-cyan-400 animate-spin mx-auto" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-white">Loading available inventory...</h2>
+          </div>
+        ) : remoteError && catalogItems.length === 0 ? (
+          <div className="neon-panel rounded-2xl p-10 text-center space-y-3">
+            <Package className="w-10 h-10 text-amber-400 mx-auto" aria-hidden="true" />
+            <h2 className="text-base font-bold text-white">Inventory catalog is updating</h2>
+            <p className="text-xs text-slate-400 max-w-md mx-auto">{remoteError}</p>
+            <button
+              type="button"
+              onClick={() => void fetchPublishedFeed()}
+              className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="neon-panel rounded-2xl p-12 text-center space-y-3">
             <Package className="w-10 h-10 text-slate-500 mx-auto" aria-hidden="true" />
             <h2 className="text-base font-bold text-white">No matching items currently in stock</h2>
+            {(searchQuery || locationFilter !== 'All Locations' || familyFilter !== 'All Categories') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setLocationFilter('All Locations');
+                  setFamilyFilter('All Categories');
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-200 text-xs font-bold cursor-pointer"
+              >
+                Reset Filters
+              </button>
+            )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-            {filtered.map((item) => {
-              const isExp = expandedId === item.id;
-              const safeFacebookUrl = sanitizeExternalUrl(item.facebookUrl);
-              return (
-                <article
-                  key={item.id}
-                  className="neon-panel rounded-2xl overflow-hidden flex flex-col"
-                >
-                  <div className="relative aspect-[4/3] bg-slate-900">
-                    {item.imageUrl ? (
-                      <img
-                        src={item.imageUrl}
-                        alt={item.name}
-                        loading="lazy"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 text-xs">
-                        <Package className="w-8 h-8 mb-1 opacity-60" aria-hidden="true" />
-                        <span>In Stock</span>
-                      </div>
-                    )}
-                    <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-cyan-200 text-[11px] font-bold inline-flex items-center gap-1">
-                      <MapPin className="w-3 h-3" aria-hidden="true" />
-                      {item.location}
-                    </span>
-                    <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-white text-[11px] font-bold">
-                      Qty: {item.quantity}
-                    </span>
-                  </div>
+          <>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span>
+                Showing <strong className="text-white">{filtered.length}</strong> of{' '}
+                {catalogItems.length} active item{catalogItems.length === 1 ? '' : 's'}
+              </span>
+              <span>First come, first served · Prices reflect in-store asking price</span>
+            </div>
 
-                  <div className="p-4 flex-1 flex flex-col space-y-2">
-                    <h2 className="text-sm font-bold text-white line-clamp-2">{item.name}</h2>
-                    <div className="flex flex-wrap gap-1.5 text-[11px]">
-                      <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30">
-                        {item.condition}
-                      </span>
-                      {item.modelNumber && (
-                        <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono inline-flex items-center gap-1">
-                          <Tag className="w-3 h-3" aria-hidden="true" />
-                          {item.modelNumber}
-                        </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+              {filtered.map((item) => {
+                const isExp = expandedId === item.id;
+                const safeFacebookUrl = sanitizeExternalUrl(item.facebookUrl);
+                return (
+                  <article
+                    key={item.id}
+                    className="neon-panel rounded-2xl overflow-hidden flex flex-col"
+                  >
+                    <div className="relative aspect-[4/3] bg-slate-900">
+                      {item.imageUrl ? (
+                        <img
+                          src={item.imageUrl}
+                          alt={item.name}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 text-xs gap-1">
+                          <Package className="w-8 h-8 opacity-60" aria-hidden="true" />
+                          <span>{item.type || 'In Stock'}</span>
+                        </div>
                       )}
+                      <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-cyan-200 text-[11px] font-bold inline-flex items-center gap-1">
+                        <MapPin className="w-3 h-3" aria-hidden="true" />
+                        {item.location}
+                      </span>
+                      <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-white text-[11px] font-bold">
+                        Qty: {item.quantity}
+                      </span>
                     </div>
 
-                    {item.description && (
-                      <div>
-                        <p className={`text-xs text-slate-400 ${isExp ? '' : 'line-clamp-2'}`}>
-                          {item.description}
-                        </p>
-                        {item.description.length > 80 && (
-                          <button
-                            type="button"
-                            onClick={() => setExpandedId(isExp ? null : item.id)}
-                            className="text-[11px] text-cyan-300 hover:underline mt-0.5 cursor-pointer"
-                          >
-                            {isExp ? 'Show less' : 'Read more'}
-                          </button>
+                    <div className="p-4 flex-1 flex flex-col space-y-2">
+                      <h2 className="text-sm font-bold text-white line-clamp-2">{item.name}</h2>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30">
+                          {item.condition}
+                        </span>
+                        {item.type && (
+                          <span className="px-2 py-0.5 rounded bg-violet-500/15 text-violet-200 border border-violet-400/30">
+                            {item.type}
+                          </span>
+                        )}
+                        {item.modelNumber && (
+                          <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono inline-flex items-center gap-1">
+                            <Tag className="w-3 h-3" aria-hidden="true" />
+                            {item.modelNumber}
+                          </span>
                         )}
                       </div>
-                    )}
 
-                    <div className="mt-auto pt-3 border-t border-slate-800 flex items-center justify-between">
-                      <div>
-                        <div className="text-[10px] uppercase text-slate-400">Asking Price</div>
-                        <div className="text-lg font-black text-lime-300">
-                          {item.resaleValue > 0 ? `$${item.resaleValue.toFixed(2)}` : 'Message for Price'}
-                        </div>
+                      <div className="text-[11px] text-cyan-200/85 flex items-center gap-1">
+                        <Store className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{item.storeSubtitle}</span>
                       </div>
-                      {safeFacebookUrl && (
-                        <a
-                          href={safeFacebookUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-xs text-cyan-300 hover:underline inline-flex items-center gap-1"
-                        >
-                          <span>Listing</span>
-                          <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                        </a>
+
+                      {item.description && (
+                        <div>
+                          <p className={`text-xs text-slate-400 ${isExp ? '' : 'line-clamp-2'}`}>
+                            {item.description}
+                          </p>
+                          {item.description.length > 80 && (
+                            <button
+                              type="button"
+                              onClick={() => setExpandedId(isExp ? null : item.id)}
+                              className="text-[11px] text-cyan-300 hover:underline mt-0.5 cursor-pointer"
+                            >
+                              {isExp ? 'Show less' : 'Read more'}
+                            </button>
+                          )}
+                        </div>
                       )}
+
+                      <div className="mt-auto pt-3 border-t border-slate-800 flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[10px] uppercase text-slate-400">Sale Price</div>
+                          <div className="text-lg font-black text-lime-300 tabular-nums">
+                            {item.resaleValue > 0
+                              ? `$${item.resaleValue.toFixed(2)}`
+                              : 'Message for Price'}
+                          </div>
+                        </div>
+                        {safeFacebookUrl && (
+                          <a
+                            href={safeFacebookUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs text-cyan-300 hover:underline inline-flex items-center gap-1 shrink-0"
+                          >
+                            <span>Listing</span>
+                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          </a>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+                  </article>
+                );
+              })}
+            </div>
+          </>
         )}
       </main>
     </div>
@@ -382,6 +567,26 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
   const [copiedReply, setCopiedReply] = useState<boolean>(false);
   const [copiedUrlKey, setCopiedUrlKey] = useState<string | null>(null);
 
+  // Public Catalog & WordPress Embed state
+  const initialPrefs = useMemo(
+    () => loadPublicCatalogPrefs(settings.businessName),
+    [settings.businessName]
+  );
+  const [storefrontName, setStorefrontName] = useState<string>(initialPrefs.businessName);
+  const [hideBackstock, setHideBackstock] = useState<boolean>(initialPrefs.hideBackstock);
+  const [publishRepo, setPublishRepo] = useState<string>(initialPrefs.repo);
+  const [githubToken, setGithubToken] = useState<string>(() => loadGitHubPublishToken());
+  const [showTokenSetup, setShowTokenSetup] = useState<boolean>(false);
+  const [lastPublishedAt, setLastPublishedAt] = useState<string | undefined>(
+    initialPrefs.lastPublishedAt
+  );
+  const [embedStoreScope, setEmbedStoreScope] = useState<string>('');
+  const [isPublishing, setIsPublishing] = useState<boolean>(false);
+  const [publishNotice, setPublishNotice] = useState<{
+    tone: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -392,11 +597,30 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
   const publicItems = useMemo(() => {
     const out: PublicCatalogItem[] = [];
     for (const it of items) {
-      const clean = sanitizeToPublicCatalogItem(it, stores);
+      const clean = sanitizeItemForPublicCatalog(it, stores, { hideBackstock });
       if (clean) out.push(clean);
     }
     return out;
-  }, [items, stores]);
+  }, [items, stores, hideBackstock]);
+
+  const publicUnitCount = useMemo(
+    () => publicItems.reduce((sum, it) => sum + Math.max(1, it.quantity), 0),
+    [publicItems]
+  );
+
+  const persistPrefs = useCallback(
+    (overrides?: Partial<{ businessName: string; hideBackstock: boolean; repo: string; lastPublishedAt: string; lastPublishedListings: number; lastPublishedUnits: number }>) => {
+      savePublicCatalogPrefs({
+        businessName: overrides?.businessName ?? storefrontName,
+        hideBackstock: overrides?.hideBackstock ?? hideBackstock,
+        repo: overrides?.repo ?? publishRepo,
+        lastPublishedAt: overrides?.lastPublishedAt ?? lastPublishedAt,
+        lastPublishedListings: overrides?.lastPublishedListings,
+        lastPublishedUnits: overrides?.lastPublishedUnits,
+      });
+    },
+    [storefrontName, hideBackstock, publishRepo, lastPublishedAt]
+  );
 
   const handleMatchAndDraft = useCallback(() => {
     const raw = customerMessage.trim();
@@ -415,7 +639,8 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
 
     const scored = publicItems
       .map((item) => {
-        const hay = `${item.name} ${item.modelNumber} ${item.description} ${item.location} ${item.boothNumber}`.toLowerCase();
+        const hay =
+          `${item.name} ${item.modelNumber} ${item.description} ${item.location} ${item.boothNumber} ${item.family} ${item.type}`.toLowerCase();
         let hits = 0;
         for (const tok of queryTokens) {
           const variants = expandCatalogSearchToken(tok);
@@ -429,14 +654,15 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
       .map((s) => s.item);
 
     setMatchedItems(scored);
+    const liveLink = buildPublicEmbedUrl();
 
     if (scored.length === 0) {
       const lines = [
-        `Hi! Thanks for reaching out to ${settings.businessName || 'Neon Pallets'}.`,
+        `Hi! Thanks for reaching out to ${storefrontName || DEFAULT_STOREFRONT_NAME}.`,
         `I checked our current in-stock booth inventory and don't see an exact match for that request right now.`,
       ];
       if (includeCatalogLink) {
-        lines.push(`\nFeel free to browse our live available stock anytime:\n${buildPublicCatalogUrl()}`);
+        lines.push(`\nFeel free to browse our live available stock anytime:\n${liveLink}`);
       }
       setReplyText(lines.join('\n'));
       return;
@@ -456,10 +682,10 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
       `First come, first served — let me know which one you'd like to grab!`,
     ];
     if (includeCatalogLink) {
-      lines.push(`\nBrowse all available stock here: ${buildPublicCatalogUrl()}`);
+      lines.push(`\nBrowse all available stock here: ${liveLink}`);
     }
     setReplyText(lines.join('\n'));
-  }, [customerMessage, publicItems, includeCatalogLink, settings.businessName]);
+  }, [customerMessage, publicItems, includeCatalogLink, storefrontName]);
 
   const handlePaste = async () => {
     try {
@@ -477,20 +703,72 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
     setTimeout(() => setCopiedReply(false), 2000);
   };
 
-  const handleCopyUrl = async (url: string, key: string) => {
-    await navigator.clipboard.writeText(url);
+  const handleCopyText = async (text: string, key: string) => {
+    await navigator.clipboard.writeText(text);
     setCopiedUrlKey(key);
     setTimeout(() => setCopiedUrlKey(null), 2000);
   };
 
-  const handleDownloadSafeJson = () => {
-    const blob = new Blob([JSON.stringify(publicItems, null, 2)], {
+  const handlePublishLiveCatalog = async () => {
+    if (!githubToken.trim()) {
+      setShowTokenSetup(true);
+      setPublishNotice({
+        tone: 'error',
+        text: 'Paste your 1-time GitHub Fine-Grained Token below (Contents: Read & Write on neon-pallets) to enable 1-click live publishing.',
+      });
+      return;
+    }
+
+    setIsPublishing(true);
+    setPublishNotice(null);
+    try {
+      saveGitHubPublishToken(githubToken);
+      const payload = await buildPublicCatalogPayload(items, stores, {
+        businessName: storefrontName,
+        hideBackstock,
+        compressImage: compressCatalogImageForWeb,
+      });
+
+      const res = await publishCatalogToGitHub({
+        token: githubToken,
+        payload,
+        repo: publishRepo || DEFAULT_PUBLIC_CATALOG_REPO,
+      });
+
+      const nowIso = payload.publishedAt;
+      setLastPublishedAt(nowIso);
+      persistPrefs({
+        lastPublishedAt: nowIso,
+        lastPublishedListings: payload.totalListings,
+        lastPublishedUnits: payload.totalUnits,
+      });
+      setPublishNotice({
+        tone: 'ok',
+        text: `Published ${payload.totalListings} active listings (${payload.totalUnits} units) to your live storefront! Your WordPress page on alphaassetsindiana.com will show the new stock within ~1 minute (${res.commitSha.slice(0, 7)}).`,
+      });
+    } catch (err) {
+      setPublishNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to publish public catalog.',
+      });
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  const handleDownloadSafeJson = async () => {
+    const payload = await buildPublicCatalogPayload(items, stores, {
+      businessName: storefrontName,
+      hideBackstock,
+      compressImage: compressCatalogImageForWeb,
+    });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `neon-pallets-public-catalog-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `catalog.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -499,11 +777,24 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
 
   if (!isOpen) return null;
 
+  const wpEmbedHtml = buildWordPressEmbedHtml({
+    storeSlug: embedStoreScope || undefined,
+    hideBackstock,
+    businessName: storefrontName,
+  });
+
   const catalogUrls = [
-    { key: 'all', label: 'All Locations', url: buildPublicCatalogUrl() },
-    { key: 'cra', label: 'Crawfordsville', url: buildPublicCatalogUrl('crawfordsville') },
-    { key: 'laf', label: 'Lafayette', url: buildPublicCatalogUrl('lafayette') },
-    { key: 'pickup', label: 'Local Pickup', url: buildPublicCatalogUrl('pickup') },
+    { key: 'all', label: 'All Locations (Public Storefront)', url: buildPublicEmbedUrl({ hideBackstock }) },
+    {
+      key: 'cra',
+      label: 'Crawfordsville Only',
+      url: buildPublicEmbedUrl({ storeSlug: 'crawfordsville', hideBackstock }),
+    },
+    {
+      key: 'laf',
+      label: 'Lafayette Only',
+      url: buildPublicEmbedUrl({ storeSlug: 'lafayette', hideBackstock }),
+    },
   ];
 
   return (
@@ -523,11 +814,14 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
               <MessageSquare className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <h1 id="customer-inquiry-modal-title" className="text-base sm:text-lg font-bold text-white truncate">
-                Customer Inquiry Matcher &amp; Public Catalog
+              <h1
+                id="customer-inquiry-modal-title"
+                className="text-base sm:text-lg font-bold text-white truncate"
+              >
+                Customer Inquiry &amp; WordPress Catalog
               </h1>
               <p className="text-xs text-slate-400 truncate">
-                Searches {publicItems.length} Active items — strictly strips Cost Basis, Pallet ID, &amp; Audit Notes
+                {publicItems.length} Active items ({publicUnitCount} units) — Cost Basis, Pallet IDs, &amp; Notes strictly stripped
               </p>
             </div>
           </div>
@@ -571,8 +865,8 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                 : 'bg-slate-900 border-slate-800 text-slate-400'
             }`}
           >
-            <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Shareable Public Catalog</span>
+            <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>WordPress Embed &amp; Publish</span>
           </button>
         </div>
 
@@ -703,14 +997,243 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
             </>
           ) : (
             <div className="space-y-4 text-xs">
-              <div className="bg-[#11182c] border border-slate-800 rounded-2xl p-4 space-y-3">
-                <h2 className="text-sm font-bold text-white">
-                  Shareable Public-Safe Catalog Links (`?catalog=1`)
-                </h2>
-                <p className="text-slate-400">
-                  Contains only Active items with Asking Price, Condition, Qty, &amp; Booth Location — private Cost Basis, Pallet IDs, &amp; Audit Notes are completely stripped.
-                </p>
+              {/* 1. Publish Live Catalog Panel */}
+              <div className="bg-[#11182c] border border-cyan-500/30 rounded-2xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                      <UploadCloud className="w-4 h-4 text-lime-300" aria-hidden="true" />
+                      <span>Publish Live Storefront Catalog</span>
+                    </h2>
+                    <p className="text-slate-400 mt-0.5">
+                      Publishes only <strong className="text-white">Active</strong> items with photo, condition, qty, store location, &amp; sale price. Cost basis, MSRP, pallet IDs, SKUs, &amp; notes are never included.
+                    </p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full bg-lime-400/15 border border-lime-400/35 text-lime-300 font-mono text-[11px] font-bold shrink-0">
+                    {publicItems.length} items · {publicUnitCount} units
+                  </span>
+                </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="catalog-storefront-name"
+                      className="block text-[11px] font-bold text-slate-300 mb-1"
+                    >
+                      Storefront Display Name
+                    </label>
+                    <input
+                      id="catalog-storefront-name"
+                      type="text"
+                      value={storefrontName}
+                      onChange={(e) => {
+                        setStorefrontName(e.target.value);
+                        persistPrefs({ businessName: e.target.value });
+                      }}
+                      placeholder={DEFAULT_STOREFRONT_NAME}
+                      className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div className="flex items-end pb-1">
+                    <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hideBackstock}
+                        onChange={(e) => {
+                          setHideBackstock(e.target.checked);
+                          persistPrefs({ hideBackstock: e.target.checked });
+                        }}
+                        className="accent-cyan-400 w-4 h-4"
+                      />
+                      <span>Hide Unassigned Backstock (only show store booths)</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Optional 1-Time GitHub Publish Token Setup */}
+                <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-slate-200 font-semibold">
+                      <KeyRound className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+                      <span>
+                        1-Click Publish Token:{' '}
+                        {githubToken.trim() ? (
+                          <span className="text-lime-300">Saved on this device</span>
+                        ) : (
+                          <span className="text-amber-300">Not set yet (1-time 30s setup)</span>
+                        )}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowTokenSetup((v) => !v)}
+                      className="text-cyan-300 hover:underline font-bold cursor-pointer"
+                    >
+                      {showTokenSetup ? 'Hide Token Settings' : 'Configure Token'}
+                    </button>
+                  </div>
+
+                  {showTokenSetup && (
+                    <div className="space-y-2 pt-1.5 border-t border-slate-800">
+                      <p className="text-[11px] text-slate-400">
+                        Stored strictly locally in this browser (never exported in Drive backups or public catalog). Create a free{' '}
+                        <a
+                          href="https://github.com/settings/personal-access-tokens/new"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-cyan-300 underline"
+                        >
+                          GitHub Fine-Grained Token
+                        </a>{' '}
+                        scoped ONLY to repository <code className="text-slate-200">{publishRepo}</code> with{' '}
+                        <strong className="text-white">Contents: Read and write</strong>.
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="password"
+                          value={githubToken}
+                          onChange={(e) => {
+                            setGithubToken(e.target.value);
+                            saveGitHubPublishToken(e.target.value);
+                          }}
+                          placeholder="github_pat_..."
+                          aria-label="GitHub Fine-Grained Publish Token"
+                          className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white font-mono"
+                        />
+                        <input
+                          type="text"
+                          value={publishRepo}
+                          onChange={(e) => {
+                            setPublishRepo(e.target.value);
+                            persistPrefs({ repo: e.target.value });
+                          }}
+                          placeholder={DEFAULT_PUBLIC_CATALOG_REPO}
+                          aria-label="GitHub repository for catalog publishing"
+                          className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-300 font-mono"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {publishNotice && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-xs border ${
+                      publishNotice.tone === 'ok'
+                        ? 'bg-lime-500/10 border-lime-400/40 text-lime-200'
+                        : 'bg-rose-500/10 border-rose-400/40 text-rose-200'
+                    }`}
+                  >
+                    {publishNotice.text}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isPublishing || publicItems.length === 0}
+                      onClick={() => void handlePublishLiveCatalog()}
+                      className="px-4 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-40 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {isPublishing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <UploadCloud className="w-4 h-4" aria-hidden="true" />
+                      )}
+                      <span>{isPublishing ? 'Publishing...' : 'Publish Live Catalog'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        window.open(
+                          buildPublicEmbedUrl({ storeSlug: embedStoreScope || undefined, hideBackstock }),
+                          '_blank',
+                          'noopener,noreferrer'
+                        )
+                      }
+                      className="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Preview Live Storefront</span>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSafeJson()}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Download catalog.json</span>
+                  </button>
+                </div>
+
+                {lastPublishedAt && (
+                  <p className="text-[11px] text-slate-400">
+                    Last published from this device: {new Date(lastPublishedAt).toLocaleString()}
+                  </p>
+                )}
+              </div>
+
+              {/* 2. WordPress Embed Snippet Panel */}
+              <div className="bg-[#11182c] border border-slate-800 rounded-2xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                      <Code2 className="w-4 h-4 text-cyan-300" aria-hidden="true" />
+                      <span>WordPress Embed Code (alphaassetsindiana.com)</span>
+                    </h2>
+                    <p className="text-slate-400 mt-0.5">
+                      Keeps shoppers on your own domain with zero GitHub branding and no access to your private admin app.
+                    </p>
+                  </div>
+
+                  <select
+                    aria-label="WordPress embed store filter"
+                    value={embedStoreScope}
+                    onChange={(e) => setEmbedStoreScope(e.target.value)}
+                    className="rounded-xl bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="">Default: All Stores</option>
+                    <option value="crawfordsville">Pre-filter: Crawfordsville</option>
+                    <option value="lafayette">Pre-filter: Lafayette</option>
+                  </select>
+                </div>
+
+                <pre className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-[11px] font-mono text-cyan-200 overflow-x-auto whitespace-pre-wrap break-all">
+                  {wpEmbedHtml}
+                </pre>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(wpEmbedHtml, 'wp-embed')}
+                    className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedUrlKey === 'wp-embed' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Copied WordPress Code!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Copy WordPress Embed Code</span>
+                      </>
+                    )}
+                  </button>
+                  <span className="text-[11px] text-slate-400">
+                    WordPress → Pages → Add New → <strong>+ Custom HTML</strong> block → Paste → Publish
+                  </span>
+                </div>
+              </div>
+
+              {/* 3. Direct Shareable Public Links */}
+              <div className="bg-[#11182c] border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                  <Share2 className="w-4 h-4 text-cyan-300" aria-hidden="true" />
+                  <span>Direct Shareable Storefront Links</span>
+                </h2>
                 <div className="space-y-2">
                   {catalogUrls.map((c) => (
                     <div
@@ -726,7 +1249,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                       <div className="flex gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => void handleCopyUrl(c.url, c.key)}
+                          onClick={() => void handleCopyText(c.url, c.key)}
                           className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold cursor-pointer"
                         >
                           {copiedUrlKey === c.key ? 'Copied!' : 'Copy'}
@@ -741,16 +1264,6 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                       </div>
                     </div>
                   ))}
-                </div>
-
-                <div className="flex justify-end pt-2">
-                  <button
-                    type="button"
-                    onClick={handleDownloadSafeJson}
-                    className="px-4 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold cursor-pointer"
-                  >
-                    Export Public-Safe Catalog JSON ({publicItems.length} items)
-                  </button>
                 </div>
               </div>
             </div>

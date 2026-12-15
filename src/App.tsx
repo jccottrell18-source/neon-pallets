@@ -82,11 +82,16 @@ function NeonPalletsRoot() {
     reason: string;
   } | null>(null);
 
-  // Query-param routing (?catalog=1 and ?sku=...) — never pathname routes
+  // Query-param routing (?catalog=1, ?embed=1, and ?sku=...) — never pathname routes
+  const [embedMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('embed') === '1' || params.get('public') === '1';
+  });
   const [catalogMode, setCatalogMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const params = new URLSearchParams(window.location.search);
-    return params.get('catalog') === '1';
+    return params.get('catalog') === '1' || params.get('embed') === '1';
   });
 
   const [activeView, setActiveView] = useState<AppPrimaryView>('dashboard');
@@ -347,6 +352,14 @@ function NeonPalletsRoot() {
       setIsSyncing(false);
     }
   };
+
+  if (catalogMode && embedMode) {
+    return (
+      <Suspense fallback={<ViewFallback />}>
+        <PublicCustomerCatalog embedMode />
+      </Suspense>
+    );
+  }
 
   if (!isHydrated) {
     return (

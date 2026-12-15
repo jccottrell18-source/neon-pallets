@@ -331,7 +331,7 @@ export default function AppShell({
                 className="flex items-center gap-2 px-3 py-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-100 cursor-pointer text-left"
               >
                 <MessageSquareText size={15} className="text-cyan-300 shrink-0" aria-hidden="true" />
-                <span className="truncate">Buyer Reply Tool</span>
+                <span className="truncate">Publish &amp; Buyer Reply</span>
               </button>
               <button
                 type="button"
