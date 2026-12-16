@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Code2,
   Copy,
@@ -10,6 +13,8 @@ import {
   Globe,
   KeyRound,
   Layers,
+  LayoutGrid,
+  List,
   Loader2,
   MapPin,
   MessageSquare,
@@ -61,6 +66,7 @@ export type FriendlyLocationFilter =
   | 'Local Pickup';
 
 type CatalogSortMode = 'name' | 'price_asc' | 'price_desc';
+type CatalogViewMode = 'list' | 'grid';
 
 const CATALOG_SYNONYM_GROUPS: string[][] = [
   ['knife', 'knives', 'blade', 'blades', 'cutter', 'cutters', 'utility knife'],
@@ -121,6 +127,13 @@ export function PublicCustomerCatalog({
   const { items, stores, settings, isHydrated } = useInventory();
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<CatalogSortMode>('name');
+  const [viewMode, setViewMode] = useState<CatalogViewMode>(() => {
+    if (typeof window === 'undefined') return 'grid';
+    const param = (new URLSearchParams(window.location.search).get('view') || '').toLowerCase();
+    if (param === 'list') return 'list';
+    if (param === 'grid') return 'grid';
+    return window.innerWidth < 640 ? 'list' : 'grid';
+  });
   const [familyFilter, setFamilyFilter] = useState<string>('All Categories');
   const [locationFilter, setLocationFilter] = useState<string>(() => {
     if (typeof window === 'undefined') return 'All Locations';
@@ -376,6 +389,39 @@ export function PublicCustomerCatalog({
               <option value="price_asc">Price: Low → High</option>
               <option value="price_desc">Price: High → Low</option>
             </select>
+
+            <div
+              role="group"
+              aria-label="Catalog view mode"
+              className="inline-flex items-center rounded-xl bg-slate-900 border border-slate-700 p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                aria-pressed={viewMode === 'list'}
+                onClick={() => setViewMode('list')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  viewMode === 'list'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>List</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === 'grid'}
+                onClick={() => setViewMode('grid')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  viewMode === 'grid'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Grid</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -445,109 +491,248 @@ export function PublicCustomerCatalog({
               <span>
                 Showing <strong className="text-white">{filtered.length}</strong> of{' '}
                 {catalogItems.length} active item{catalogItems.length === 1 ? '' : 's'}
+                {viewMode === 'list' && (
+                  <span className="text-cyan-300/90"> · Tap any item to view photo &amp; details</span>
+                )}
               </span>
               <span>First come, first served · Prices reflect in-store asking price</span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {filtered.map((item) => {
-                const isExp = expandedId === item.id;
-                const safeFacebookUrl = sanitizeExternalUrl(item.facebookUrl);
-                return (
-                  <article
-                    key={item.id}
-                    className="neon-panel rounded-2xl overflow-hidden flex flex-col"
-                  >
-                    <div className="relative aspect-[4/3] bg-slate-900">
-                      {item.imageUrl ? (
-                        <img
-                          src={item.imageUrl}
-                          alt={item.name}
-                          loading="lazy"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 text-xs gap-1">
-                          <Package className="w-8 h-8 opacity-60" aria-hidden="true" />
-                          <span>{item.type || 'In Stock'}</span>
-                        </div>
-                      )}
-                      <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-cyan-200 text-[11px] font-bold inline-flex items-center gap-1">
-                        <MapPin className="w-3 h-3" aria-hidden="true" />
-                        {item.location}
-                      </span>
-                      <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-white text-[11px] font-bold">
-                        Qty: {item.quantity}
-                      </span>
-                    </div>
-
-                    <div className="p-4 flex-1 flex flex-col space-y-2">
-                      <h2 className="text-sm font-bold text-white line-clamp-2">{item.name}</h2>
-                      <div className="flex flex-wrap gap-1.5 text-[11px]">
-                        <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30">
-                          {item.condition}
-                        </span>
-                        {item.type && (
-                          <span className="px-2 py-0.5 rounded bg-violet-500/15 text-violet-200 border border-violet-400/30">
-                            {item.type}
-                          </span>
-                        )}
-                        {item.modelNumber && (
-                          <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono inline-flex items-center gap-1">
-                            <Tag className="w-3 h-3" aria-hidden="true" />
-                            {item.modelNumber}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="text-[11px] text-cyan-200/85 flex items-center gap-1">
-                        <Store className="w-3 h-3 shrink-0" aria-hidden="true" />
-                        <span className="truncate">{item.storeSubtitle}</span>
-                      </div>
-
-                      {item.description && (
-                        <div>
-                          <p className={`text-xs text-slate-400 ${isExp ? '' : 'line-clamp-2'}`}>
-                            {item.description}
-                          </p>
-                          {item.description.length > 80 && (
-                            <button
-                              type="button"
-                              onClick={() => setExpandedId(isExp ? null : item.id)}
-                              className="text-[11px] text-cyan-300 hover:underline mt-0.5 cursor-pointer"
-                            >
-                              {isExp ? 'Show less' : 'Read more'}
-                            </button>
+            {viewMode === 'list' ? (
+              <div className="neon-panel rounded-2xl overflow-hidden divide-y divide-slate-800/80">
+                {filtered.map((item) => {
+                  const isExp = expandedId === item.id;
+                  const safeFacebookUrl = sanitizeExternalUrl(item.facebookUrl);
+                  return (
+                    <article key={item.id} className={isExp ? 'bg-slate-900/60' : 'hover:bg-slate-800/35 transition-colors'}>
+                      <button
+                        type="button"
+                        aria-expanded={isExp}
+                        onClick={() => setExpandedId(isExp ? null : item.id)}
+                        className="w-full px-3.5 sm:px-4 py-3 flex items-center justify-between gap-3 text-left cursor-pointer"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-bold text-white leading-snug line-clamp-2">
+                            {item.name}
+                          </div>
+                          {!isExp && item.description && (
+                            <p className="text-xs text-slate-400 truncate mt-0.5">
+                              {item.description}
+                            </p>
                           )}
-                        </div>
-                      )}
-
-                      <div className="mt-auto pt-3 border-t border-slate-800 flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-[10px] uppercase text-slate-400">Sale Price</div>
-                          <div className="text-lg font-black text-lime-300 tabular-nums">
-                            {item.resaleValue > 0
-                              ? `$${item.resaleValue.toFixed(2)}`
-                              : 'Message for Price'}
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] mt-1">
+                            <span className="text-cyan-300 font-semibold inline-flex items-center gap-0.5">
+                              <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              {item.location}
+                            </span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-slate-300 font-mono">Qty {item.quantity}</span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-amber-200/90">{item.condition}</span>
+                            {item.imageUrl && (
+                              <>
+                                <span className="text-slate-500">·</span>
+                                <span className="text-violet-300 inline-flex items-center gap-0.5 font-semibold">
+                                  <Camera className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  Photo
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
-                        {safeFacebookUrl && (
-                          <a
-                            href={safeFacebookUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-xs text-cyan-300 hover:underline inline-flex items-center gap-1 shrink-0"
-                          >
-                            <span>Listing</span>
-                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                          </a>
+
+                        <div className="shrink-0 flex items-center gap-2">
+                          <div className="text-right">
+                            <div className="text-base sm:text-lg font-black text-lime-300 tabular-nums">
+                              {item.resaleValue > 0 ? `$${item.resaleValue.toFixed(2)}` : 'Message'}
+                            </div>
+                          </div>
+                          {isExp ? (
+                            <ChevronUp className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                          )}
+                        </div>
+                      </button>
+
+                      {isExp && (
+                        <div className="px-3.5 sm:px-4 pb-4 pt-3 bg-slate-950/60 border-t border-slate-800/80 flex flex-col sm:flex-row gap-3.5">
+                          <div className="w-full sm:w-52 shrink-0 rounded-xl overflow-hidden bg-slate-900 border border-slate-800 aspect-[4/3]">
+                            {item.imageUrl ? (
+                              <img
+                                src={item.imageUrl}
+                                alt={item.name}
+                                loading="lazy"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 text-xs gap-1">
+                                <Package className="w-7 h-7 opacity-60" aria-hidden="true" />
+                                <span>No photo uploaded yet</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="min-w-0 flex-1 space-y-2 text-xs">
+                            <div className="flex flex-wrap gap-1.5 text-[11px]">
+                              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30">
+                                {item.condition}
+                              </span>
+                              {item.type && (
+                                <span className="px-2 py-0.5 rounded bg-violet-500/15 text-violet-200 border border-violet-400/30">
+                                  {item.type}
+                                </span>
+                              )}
+                              {item.modelNumber && (
+                                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono inline-flex items-center gap-1">
+                                  <Tag className="w-3 h-3" aria-hidden="true" />
+                                  {item.modelNumber}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="text-cyan-200 flex items-center gap-1.5 font-semibold">
+                              <Store className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>{item.storeSubtitle}</span>
+                              <span className="text-slate-500">·</span>
+                              <span className="text-white font-mono">Qty {item.quantity} avail</span>
+                            </div>
+
+                            {item.description && (
+                              <p className="text-slate-300 leading-relaxed whitespace-pre-line">
+                                {item.description}
+                              </p>
+                            )}
+
+                            <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-slate-400">
+                                Sale Price:{' '}
+                                <strong className="text-lime-300 text-sm font-black tabular-nums">
+                                  {item.resaleValue > 0
+                                    ? `$${item.resaleValue.toFixed(2)}`
+                                    : 'Message for Price'}
+                                </strong>
+                              </span>
+                              {safeFacebookUrl && (
+                                <a
+                                  href={safeFacebookUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/25 font-bold inline-flex items-center gap-1"
+                                >
+                                  <span>View Listing</span>
+                                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                {filtered.map((item) => {
+                  const isExp = expandedId === item.id;
+                  const safeFacebookUrl = sanitizeExternalUrl(item.facebookUrl);
+                  return (
+                    <article
+                      key={item.id}
+                      className="neon-panel rounded-2xl overflow-hidden flex flex-col"
+                    >
+                      <div className="relative aspect-[4/3] bg-slate-900">
+                        {item.imageUrl ? (
+                          <img
+                            src={item.imageUrl}
+                            alt={item.name}
+                            loading="lazy"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 text-xs gap-1">
+                            <Package className="w-8 h-8 opacity-60" aria-hidden="true" />
+                            <span>{item.type || 'In Stock'}</span>
+                          </div>
                         )}
+                        <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-cyan-200 text-[11px] font-bold inline-flex items-center gap-1">
+                          <MapPin className="w-3 h-3" aria-hidden="true" />
+                          {item.location}
+                        </span>
+                        <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-slate-950/85 text-white text-[11px] font-bold">
+                          Qty: {item.quantity}
+                        </span>
                       </div>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+
+                      <div className="p-4 flex-1 flex flex-col space-y-2">
+                        <h2 className="text-sm font-bold text-white line-clamp-2">{item.name}</h2>
+                        <div className="flex flex-wrap gap-1.5 text-[11px]">
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30">
+                            {item.condition}
+                          </span>
+                          {item.type && (
+                            <span className="px-2 py-0.5 rounded bg-violet-500/15 text-violet-200 border border-violet-400/30">
+                              {item.type}
+                            </span>
+                          )}
+                          {item.modelNumber && (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono inline-flex items-center gap-1">
+                              <Tag className="w-3 h-3" aria-hidden="true" />
+                              {item.modelNumber}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="text-[11px] text-cyan-200/85 flex items-center gap-1">
+                          <Store className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{item.storeSubtitle}</span>
+                        </div>
+
+                        {item.description && (
+                          <div>
+                            <p className={`text-xs text-slate-400 ${isExp ? '' : 'line-clamp-2'}`}>
+                              {item.description}
+                            </p>
+                            {item.description.length > 80 && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedId(isExp ? null : item.id)}
+                                className="text-[11px] text-cyan-300 hover:underline mt-0.5 cursor-pointer"
+                              >
+                                {isExp ? 'Show less' : 'Read more'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="mt-auto pt-3 border-t border-slate-800 flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[10px] uppercase text-slate-400">Sale Price</div>
+                            <div className="text-lg font-black text-lime-300 tabular-nums">
+                              {item.resaleValue > 0
+                                ? `$${item.resaleValue.toFixed(2)}`
+                                : 'Message for Price'}
+                            </div>
+                          </div>
+                          {safeFacebookUrl && (
+                            <a
+                              href={safeFacebookUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-xs text-cyan-300 hover:underline inline-flex items-center gap-1 shrink-0"
+                            >
+                              <span>Listing</span>
+                              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
           </>
         )}
       </main>
