@@ -115,7 +115,7 @@ export default function PalletDetailView({
   );
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusTab, setStatusTab] = useState<StatusTab>('All');
+  const [statusTab, setStatusTab] = useState<StatusTab>('Active');
   const [boothFilter, setBoothFilter] = useState<string>('All');
   const [sortBy, setSortBy] = useState<SortField>('dateAdded');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');

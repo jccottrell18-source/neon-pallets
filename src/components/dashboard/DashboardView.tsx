@@ -146,7 +146,7 @@ export default function DashboardView({
 
   // Master Inventory Register & Inline Bulk Edit state
   const [invSearch, setInvSearch] = useState('');
-  const [invStatus, setInvStatus] = useState<'All' | 'Active' | 'Sold' | 'Stolen' | 'Damaged' | 'Stale'>('All');
+  const [invStatus, setInvStatus] = useState<'All' | 'Active' | 'Sold' | 'Stolen' | 'Damaged' | 'Stale'>('Active');
   const [invSelectedBooths, setInvSelectedBooths] = useState<MultiFilterSelection>('all');
   const [invSelectedPallets, setInvSelectedPallets] = useState<MultiFilterSelection>('all');
   const [invFiltersOpen, setInvFiltersOpen] = useState<boolean>(true);
