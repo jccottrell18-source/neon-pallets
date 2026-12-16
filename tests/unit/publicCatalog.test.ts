@@ -4,6 +4,8 @@ import {
   buildPublicCatalogPayload,
   buildPublicEmbedUrl,
   buildWordPressEmbedHtml,
+  DEFAULT_LIVE_CATALOG_WEB_URL,
+  loadPublicCatalogPrefs,
   parsePublishedCatalogJson,
   publishCatalogToGitHub,
   sanitizeItemForPublicCatalog,
@@ -133,6 +135,10 @@ describe('publicCatalog', () => {
     expect(html).toContain('<iframe');
     expect(html).toContain('catalog=1&amp;embed=1');
     expect(html).toContain('Alpha Assets Indiana');
+
+    const prefs = loadPublicCatalogPrefs();
+    expect(prefs.liveCatalogUrl).toBe(DEFAULT_LIVE_CATALOG_WEB_URL);
+    expect(prefs.liveCatalogUrl).toBe('https://alphaassetsindiana.com/tools-inventory-shop/');
 
     const parsed = parsePublishedCatalogJson({
       version: '1.0',

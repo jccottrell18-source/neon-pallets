@@ -28,9 +28,9 @@ import { useInventory } from '../../state/InventoryContext';
 import { sanitizeExternalUrl } from '../../utils/imageUtils';
 import {
   buildPublicCatalogPayload,
-  buildPublicEmbedUrl,
   buildWordPressEmbedHtml,
   compressCatalogImageForWeb,
+  DEFAULT_LIVE_CATALOG_WEB_URL,
   DEFAULT_PUBLIC_CATALOG_REPO,
   DEFAULT_STOREFRONT_NAME,
   loadGitHubPublishToken,
@@ -573,6 +573,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
     [settings.businessName]
   );
   const [storefrontName, setStorefrontName] = useState<string>(initialPrefs.businessName);
+  const [liveCatalogUrl, setLiveCatalogUrl] = useState<string>(initialPrefs.liveCatalogUrl);
   const [hideBackstock, setHideBackstock] = useState<boolean>(initialPrefs.hideBackstock);
   const [publishRepo, setPublishRepo] = useState<string>(initialPrefs.repo);
   const [githubToken, setGithubToken] = useState<string>(() => loadGitHubPublishToken());
@@ -609,9 +610,20 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
   );
 
   const persistPrefs = useCallback(
-    (overrides?: Partial<{ businessName: string; hideBackstock: boolean; repo: string; lastPublishedAt: string; lastPublishedListings: number; lastPublishedUnits: number }>) => {
+    (
+      overrides?: Partial<{
+        businessName: string;
+        liveCatalogUrl: string;
+        hideBackstock: boolean;
+        repo: string;
+        lastPublishedAt: string;
+        lastPublishedListings: number;
+        lastPublishedUnits: number;
+      }>
+    ) => {
       savePublicCatalogPrefs({
         businessName: overrides?.businessName ?? storefrontName,
+        liveCatalogUrl: overrides?.liveCatalogUrl ?? liveCatalogUrl,
         hideBackstock: overrides?.hideBackstock ?? hideBackstock,
         repo: overrides?.repo ?? publishRepo,
         lastPublishedAt: overrides?.lastPublishedAt ?? lastPublishedAt,
@@ -619,7 +631,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
         lastPublishedUnits: overrides?.lastPublishedUnits,
       });
     },
-    [storefrontName, hideBackstock, publishRepo, lastPublishedAt]
+    [storefrontName, liveCatalogUrl, hideBackstock, publishRepo, lastPublishedAt]
   );
 
   const handleMatchAndDraft = useCallback(() => {
@@ -654,7 +666,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
       .map((s) => s.item);
 
     setMatchedItems(scored);
-    const liveLink = buildPublicEmbedUrl();
+    const liveLink = sanitizeExternalUrl(liveCatalogUrl) || DEFAULT_LIVE_CATALOG_WEB_URL;
 
     if (scored.length === 0) {
       const lines = [
@@ -685,7 +697,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
       lines.push(`\nBrowse all available stock here: ${liveLink}`);
     }
     setReplyText(lines.join('\n'));
-  }, [customerMessage, publicItems, includeCatalogLink, storefrontName]);
+  }, [customerMessage, publicItems, includeCatalogLink, storefrontName, liveCatalogUrl]);
 
   const handlePaste = async () => {
     try {
@@ -783,17 +795,14 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
     businessName: storefrontName,
   });
 
+  const resolvedLiveSiteUrl =
+    sanitizeExternalUrl(liveCatalogUrl) || DEFAULT_LIVE_CATALOG_WEB_URL;
+
   const catalogUrls = [
-    { key: 'all', label: 'All Locations (Public Storefront)', url: buildPublicEmbedUrl({ hideBackstock }) },
     {
-      key: 'cra',
-      label: 'Crawfordsville Only',
-      url: buildPublicEmbedUrl({ storeSlug: 'crawfordsville', hideBackstock }),
-    },
-    {
-      key: 'laf',
-      label: 'Lafayette Only',
-      url: buildPublicEmbedUrl({ storeSlug: 'lafayette', hideBackstock }),
+      key: 'live-site',
+      label: 'Your Live Website Storefront (Share with Customers)',
+      url: resolvedLiveSiteUrl,
     },
   ];
 
@@ -1048,6 +1057,54 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                       <span>Hide Unassigned Backstock (only show store booths)</span>
                     </label>
                   </div>
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="catalog-live-web-url"
+                      className="block text-[11px] font-bold text-slate-300 mb-1"
+                    >
+                      Your Live Website Catalog Link (used for Copy &amp; Buyer Replies)
+                    </label>
+                    <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                      <input
+                        id="catalog-live-web-url"
+                        type="url"
+                        value={liveCatalogUrl}
+                        onChange={(e) => {
+                          setLiveCatalogUrl(e.target.value);
+                          persistPrefs({ liveCatalogUrl: e.target.value });
+                        }}
+                        placeholder={DEFAULT_LIVE_CATALOG_WEB_URL}
+                        className="flex-1 min-w-0 rounded-xl bg-slate-900 border border-cyan-500/40 px-3 py-2 text-xs text-cyan-200 font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyText(resolvedLiveSiteUrl, 'live-url-top')}
+                        className="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {copiedUrlKey === 'live-url-top' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Copied!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Copy Link</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          window.open(resolvedLiveSiteUrl, '_blank', 'noopener,noreferrer')
+                        }
+                        className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Open</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Optional 1-Time GitHub Publish Token Setup */}
@@ -1146,16 +1203,12 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                     <button
                       type="button"
                       onClick={() =>
-                        window.open(
-                          buildPublicEmbedUrl({ storeSlug: embedStoreScope || undefined, hideBackstock }),
-                          '_blank',
-                          'noopener,noreferrer'
-                        )
+                        window.open(resolvedLiveSiteUrl, '_blank', 'noopener,noreferrer')
                       }
                       className="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Preview Live Storefront</span>
+                      <span>Open Live Website</span>
                     </button>
                   </div>
                   <button
@@ -1228,12 +1281,15 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                 </div>
               </div>
 
-              {/* 3. Direct Shareable Public Links */}
+              {/* 3. Direct Shareable Public Link */}
               <div className="bg-[#11182c] border border-slate-800 rounded-2xl p-4 space-y-2.5">
                 <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
                   <Share2 className="w-4 h-4 text-cyan-300" aria-hidden="true" />
-                  <span>Direct Shareable Storefront Links</span>
+                  <span>Direct Shareable Storefront Link</span>
                 </h2>
+                <p className="text-slate-400">
+                  Always uses your website address — zero GitHub links are shared with shoppers or inserted into Buyer Replies.
+                </p>
                 <div className="space-y-2">
                   {catalogUrls.map((c) => (
                     <div
@@ -1242,7 +1298,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                     >
                       <div className="min-w-0">
                         <div className="font-bold text-cyan-200">{c.label}</div>
-                        <div className="font-mono text-[11px] text-slate-400 truncate">
+                        <div className="font-mono text-[11px] text-slate-300 truncate">
                           {c.url}
                         </div>
                       </div>
@@ -1259,7 +1315,7 @@ export default function CustomerInquiryModal({ isOpen, onClose }: CustomerInquir
                           onClick={() => window.open(c.url, '_blank', 'noopener,noreferrer')}
                           className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold cursor-pointer"
                         >
-                          Preview
+                          Open
                         </button>
                       </div>
                     </div>

@@ -41,6 +41,7 @@ export const DEFAULT_PUBLIC_CATALOG_BRANCH = 'main';
 export const DEFAULT_PUBLIC_CATALOG_PATH = 'public/catalog.json';
 export const DEFAULT_PUBLIC_SITE_BASE = 'https://jccottrell18-source.github.io/neon-pallets/';
 export const DEFAULT_STOREFRONT_NAME = 'Alpha Assets Indiana';
+export const DEFAULT_LIVE_CATALOG_WEB_URL = 'https://alphaassetsindiana.com/tools-inventory-shop/';
 
 const LS_GH_TOKEN_KEY = 'neon_pallets_gh_publish_token';
 const LS_CATALOG_PREFS_KEY = 'neon_pallets_public_catalog_prefs';
@@ -49,6 +50,8 @@ export interface PublicCatalogPrefs {
   businessName: string;
   hideBackstock: boolean;
   repo: string;
+  /** Customer-facing website URL where the catalog is embedded (e.g. https://alphaassetsindiana.com/tools-inventory-shop/) */
+  liveCatalogUrl: string;
   lastPublishedAt?: string;
   lastPublishedListings?: number;
   lastPublishedUnits?: number;
@@ -67,6 +70,7 @@ export function loadPublicCatalogPrefs(fallbackBusinessName?: string): PublicCat
       businessName: defaultName,
       hideBackstock: false,
       repo: DEFAULT_PUBLIC_CATALOG_REPO,
+      liveCatalogUrl: DEFAULT_LIVE_CATALOG_WEB_URL,
     };
   }
   try {
@@ -76,6 +80,7 @@ export function loadPublicCatalogPrefs(fallbackBusinessName?: string): PublicCat
         businessName: defaultName,
         hideBackstock: false,
         repo: DEFAULT_PUBLIC_CATALOG_REPO,
+        liveCatalogUrl: DEFAULT_LIVE_CATALOG_WEB_URL,
       };
     }
     const parsed = JSON.parse(raw) as Partial<PublicCatalogPrefs>;
@@ -83,6 +88,9 @@ export function loadPublicCatalogPrefs(fallbackBusinessName?: string): PublicCat
       businessName: (parsed.businessName || defaultName).trim() || DEFAULT_STOREFRONT_NAME,
       hideBackstock: Boolean(parsed.hideBackstock),
       repo: (parsed.repo || DEFAULT_PUBLIC_CATALOG_REPO).trim() || DEFAULT_PUBLIC_CATALOG_REPO,
+      liveCatalogUrl:
+        (parsed.liveCatalogUrl || DEFAULT_LIVE_CATALOG_WEB_URL).trim() ||
+        DEFAULT_LIVE_CATALOG_WEB_URL,
       lastPublishedAt: parsed.lastPublishedAt,
       lastPublishedListings: parsed.lastPublishedListings,
       lastPublishedUnits: parsed.lastPublishedUnits,
@@ -92,6 +100,7 @@ export function loadPublicCatalogPrefs(fallbackBusinessName?: string): PublicCat
       businessName: defaultName,
       hideBackstock: false,
       repo: DEFAULT_PUBLIC_CATALOG_REPO,
+      liveCatalogUrl: DEFAULT_LIVE_CATALOG_WEB_URL,
     };
   }
 }
