@@ -21,6 +21,58 @@ export function getIrsMileageRate(year?: number | string | null): number {
   return DEFAULT_IRS_MILEAGE_RATE;
 }
 
+export type SalesLedgerEntryKind = 'vendor_statement' | 'cash_sale' | 'standalone_opex';
+
+/**
+ * Classifies a `SalesExpenseEntry` into:
+ * - `'standalone_opex'`: Standalone operating expense / supply purchase ($0 gross revenue or `manual_expense`).
+ * - `'cash_sale'`: Direct $0-fee cash / Marketplace sale batch or cash sales report.
+ * - `'vendor_statement'`: Monthly vendor consignment statement (e.g. Trader Buck's with CC/consignment/rent/VIP).
+ */
+export function classifySalesLedgerEntry(entry: SalesExpenseEntry): SalesLedgerEntryKind {
+  const gross = Math.max(0, Number(entry.totalGrossSales) || 0);
+  const cc = Math.max(0, Number(entry.totalCcFees) || 0);
+  const cons = Math.max(0, Number(entry.totalConsFees) || 0);
+  const comm = Math.max(0, Number(entry.totalCommFees) || 0);
+  const rent = Math.max(0, Number(entry.totalRentExpenses) || 0);
+  const vip = Math.max(0, Number(entry.vipFee) || 0);
+  const supplies = Math.max(0, Number(entry.suppliesExpense) || 0);
+  const other = Math.max(0, Number(entry.totalOtherExpenses) || 0);
+  const hasAnyExpense = cc + cons + comm + rent + vip + supplies + other > 0;
+
+  if (entry.sourceType === 'manual_expense' || (gross === 0 && hasAnyExpense)) {
+    return 'standalone_opex';
+  }
+
+  const hasVendorFeesOrRent = cc > 0 || cons > 0 || rent > 0 || vip > 0;
+  if (!hasVendorFeesOrRent) {
+    const labelText = `${entry.batchName || ''} ${entry.statementFileName || ''}`;
+    if (
+      String(entry.id || '').startsWith('stmt-cash-') ||
+      /\bcash\s*sale/i.test(labelText) ||
+      /\bdirect\s*cash/i.test(labelText)
+    ) {
+      return 'cash_sale';
+    }
+  }
+
+  return 'vendor_statement';
+}
+
+export function getStandaloneOpExTotal(entry: SalesExpenseEntry): number {
+  return Number(
+    (
+      Math.max(0, Number(entry.suppliesExpense) || 0) +
+      Math.max(0, Number(entry.totalRentExpenses) || 0) +
+      Math.max(0, Number(entry.vipFee) || 0) +
+      Math.max(0, Number(entry.totalCommFees) || 0) +
+      Math.max(0, Number(entry.totalCcFees) || 0) +
+      Math.max(0, Number(entry.totalConsFees) || 0) +
+      Math.max(0, Number(entry.totalOtherExpenses) || 0)
+    ).toFixed(2)
+  );
+}
+
 export interface ScheduleCSummary {
   itemizedGrossSales: number;
   statementGrossSales: number;

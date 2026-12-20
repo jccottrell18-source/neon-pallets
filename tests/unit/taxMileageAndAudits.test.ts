@@ -33,8 +33,10 @@ import { parseStatementCsvText } from '../../src/utils/reportExporter';
 import {
   buildScheduleCCsvString,
   buildWaveTransactionsCsvString,
+  classifySalesLedgerEntry,
   computeScheduleCSummary,
   getIrsMileageRate,
+  getStandaloneOpExTotal,
 } from '../../src/utils/taxAccountingHelper';
 import {
   SYNTHETIC_BACKUP_PAYLOAD,
@@ -417,5 +419,65 @@ Milwaukee M18 1/4 in. Hex Impact Driver,2,2953-20,$100.00`;
     expect(getDocumentFormatBadge(xlsxDataUrl, 'Lot.xlsx')).toBe('EXCEL');
     expect(isDownloadPreferredDocument(csvDataUrl, 'IHO Pallets.csv')).toBe(true);
     expect(isDownloadPreferredDocument(parsedSheet!.url, parsedSheet!.name)).toBe(false);
+
+    // Sales ledger classification separates Vendor Statements, Cash Sales, and Standalone OpEx
+    expect(
+      classifySalesLedgerEntry({
+        id: 'stmt-tb-oct',
+        batchName: 'Cash Sales Report (2026-08) (2026-10)',
+        dateReconciled: '2026-10-31T00:00:00Z',
+        sourceType: 'monthly_statement',
+        totalGrossSales: 322.48,
+        totalCcFees: 6.87,
+        totalConsFees: 20.98,
+        totalCommFees: 0,
+        totalRentExpenses: 155,
+        vipFee: 5,
+        totalOtherExpenses: 0,
+        totalNetPayout: 134.63,
+        itemSalesCount: 0,
+        matchedCount: 0,
+      })
+    ).toBe('vendor_statement');
+
+    expect(
+      classifySalesLedgerEntry({
+        id: 'stmt-cash-2026-12-13',
+        batchName: 'Cash Sale: DeWalt Jump Starters (2x)',
+        dateReconciled: '2026-12-13T00:00:00Z',
+        sourceType: 'csv_reconciliation',
+        totalGrossSales: 290,
+        totalCcFees: 0,
+        totalConsFees: 0,
+        totalCommFees: 0,
+        totalRentExpenses: 0,
+        vipFee: 0,
+        totalOtherExpenses: 0,
+        totalNetPayout: 290,
+        itemSalesCount: 2,
+        matchedCount: 2,
+      })
+    ).toBe('cash_sale');
+
+    const opExSample = {
+      id: 'opex-1',
+      batchName: 'Thermal Labels 4x6',
+      dateReconciled: '2026-12-19T12:00:00Z',
+      sourceType: 'manual_expense' as const,
+      totalGrossSales: 0,
+      totalCcFees: 0,
+      totalConsFees: 0,
+      totalCommFees: 0,
+      totalRentExpenses: 0,
+      vipFee: 0,
+      suppliesExpense: 42.5,
+      totalOtherExpenses: 0,
+      totalNetPayout: -42.5,
+      opExCategory: 'supplies' as const,
+      itemSalesCount: 0,
+      matchedCount: 0,
+    };
+    expect(classifySalesLedgerEntry(opExSample)).toBe('standalone_opex');
+    expect(getStandaloneOpExTotal(opExSample)).toBe(42.5);
   });
 });

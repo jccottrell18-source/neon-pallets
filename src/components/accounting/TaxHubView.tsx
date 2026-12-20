@@ -26,10 +26,12 @@ import type {
   SalesExpenseEntry,
 } from '../../types';
 import {
+  classifySalesLedgerEntry,
   computeScheduleCSummary,
   exportScheduleCToCSV,
   exportWaveTransactionsCSV,
   getIrsMileageRate,
+  getStandaloneOpExTotal,
 } from '../../utils/taxAccountingHelper';
 import {
   calculateMultiStopRouteMiles,
@@ -135,6 +137,8 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
   const [linkDocName, setLinkDocName] = useState<string>('');
   const [linkDocUrl, setLinkDocUrl] = useState<string>('');
   const [confirmDeleteDocKey, setConfirmDeleteDocKey] = useState<string | null>(null);
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editingEntryName, setEditingEntryName] = useState<string>('');
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -498,6 +502,25 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
         text: `Removed ${removed} legacy invoice reference${removed === 1 ? '' : 's'} from the Vault.`,
       });
     }
+  };
+
+  const statementAndCashEntries = useMemo(
+    () => salesLedger.filter((e) => classifySalesLedgerEntry(e) !== 'standalone_opex'),
+    [salesLedger]
+  );
+
+  const standaloneOpExEntries = useMemo(
+    () => salesLedger.filter((e) => classifySalesLedgerEntry(e) === 'standalone_opex'),
+    [salesLedger]
+  );
+
+  const handleSaveRenamedEntry = async (entry: SalesExpenseEntry) => {
+    const cleaned = editingEntryName.trim();
+    if (!cleaned) return;
+    await addSalesExpenseEntry({ ...entry, batchName: cleaned });
+    setEditingEntryId(null);
+    setEditingEntryName('');
+    setNotice({ tone: 'ok', text: `Renamed entry to "${cleaned}".` });
   };
 
   const totalDocs =
@@ -888,7 +911,7 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
                     : 'bg-slate-900 border-slate-700 text-slate-400'
                 }`}
               >
-                + Monthly Vendor Statement (4-Line)
+                + Monthly Vendor Statements &amp; Cash Sales ({statementAndCashEntries.length})
               </button>
               <button
                 type="button"
@@ -899,7 +922,7 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
                     : 'bg-slate-900 border-slate-700 text-slate-400'
                 }`}
               >
-                + Standalone OpEx / Supplies
+                + Standalone OpEx / Supplies ({standaloneOpExEntries.length})
               </button>
             </div>
 
@@ -1076,40 +1099,186 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
             )}
           </div>
 
-          <div className="neon-panel rounded-2xl divide-y divide-slate-800">
-            {salesLedger.map((e) => (
-              <div
-                key={e.id}
-                className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-bold text-white">{e.batchName}</span>
-                    <span className="px-2 py-0.5 rounded bg-slate-800 text-cyan-200 text-[11px]">
-                      {e.boothNumber || 'No Booth Listed'}
-                    </span>
-                    <span className="text-[11px] text-slate-400">
-                      {e.statementMonth || e.dateReconciled?.slice(0, 10)}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    Gross ${e.totalGrossSales.toFixed(2)} · CC ${e.totalCcFees.toFixed(2)} · Cons $
-                    {e.totalConsFees.toFixed(2)} · Rent ${e.totalRentExpenses.toFixed(2)} · VIP $
-                    {(e.vipFee || 0).toFixed(2)} · Net{' '}
-                    <strong className="text-lime-300">${e.totalNetPayout.toFixed(2)}</strong>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void deleteSalesExpenseEntry(e.id)}
-                  className="p-2 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-300 self-start sm:self-center cursor-pointer"
-                  aria-label="Delete statement entry"
-                >
-                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
+          {entryMode === 'monthly_statement' ? (
+            <div className="neon-panel rounded-2xl divide-y divide-slate-800">
+              <div className="px-4 py-2.5 bg-slate-900/60 flex items-center justify-between text-[11px] text-slate-400 rounded-t-2xl">
+                <span className="font-bold text-slate-200 uppercase tracking-wider">
+                  Monthly Vendor Statements &amp; Direct Cash Sales ({statementAndCashEntries.length})
+                </span>
+                <span>Gross Sales &amp; Statement Deductions</span>
               </div>
-            ))}
-          </div>
+              {statementAndCashEntries.length === 0 ? (
+                <div className="p-5 text-xs text-slate-400">
+                  No monthly vendor statements or direct cash sales logged yet.
+                </div>
+              ) : (
+                statementAndCashEntries.map((e) => {
+                  const kind = classifySalesLedgerEntry(e);
+                  const isEditingThis = editingEntryId === e.id;
+                  return (
+                    <div
+                      key={e.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        {isEditingThis ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={editingEntryName}
+                              onChange={(ev) => setEditingEntryName(ev.target.value)}
+                              aria-label="Edit statement title"
+                              className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-cyan-400/50 text-white text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveRenamedEntry(e)}
+                              className="px-2.5 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingEntryId(null);
+                                setEditingEntryName('');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-white">{e.batchName}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                kind === 'cash_sale'
+                                  ? 'bg-lime-500/15 border-lime-400/35 text-lime-200'
+                                  : 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200'
+                              }`}
+                            >
+                              {kind === 'cash_sale' ? 'Cash Sale ($0 Fees)' : 'Vendor Statement'}
+                            </span>
+                            {e.boothNumber && (
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-cyan-200 text-[11px]">
+                                {e.boothNumber}
+                              </span>
+                            )}
+                            <span className="text-[11px] text-slate-400">
+                              {e.statementMonth || e.dateReconciled?.slice(0, 10)}
+                            </span>
+                          </div>
+                        )}
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          {kind === 'cash_sale' ? (
+                            <>
+                              Direct Cash Gross ${e.totalGrossSales.toFixed(2)} · Fees $0.00 · Net{' '}
+                              <strong className="text-lime-300">${e.totalNetPayout.toFixed(2)}</strong>
+                            </>
+                          ) : (
+                            <>
+                              Gross ${e.totalGrossSales.toFixed(2)} · CC ${e.totalCcFees.toFixed(2)} · Cons $
+                              {e.totalConsFees.toFixed(2)} · Rent ${e.totalRentExpenses.toFixed(2)} · VIP $
+                              {(e.vipFee || 0).toFixed(2)} · Net{' '}
+                              <strong className="text-lime-300">${e.totalNetPayout.toFixed(2)}</strong>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 self-start sm:self-center shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingEntryId(e.id);
+                            setEditingEntryName(e.batchName);
+                          }}
+                          className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                          aria-label={`Rename ${e.batchName}`}
+                          title="Rename statement"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void deleteSalesExpenseEntry(e.id)}
+                          className="p-2 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-300 cursor-pointer"
+                          aria-label="Delete statement entry"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          ) : (
+            <div className="neon-panel rounded-2xl divide-y divide-slate-800">
+              <div className="px-4 py-2.5 bg-slate-900/60 flex items-center justify-between text-[11px] text-slate-400 rounded-t-2xl">
+                <span className="font-bold text-slate-200 uppercase tracking-wider">
+                  Standalone Operating Expenses &amp; Supplies ({standaloneOpExEntries.length})
+                </span>
+                <span>Schedule C Part II Deductions</span>
+              </div>
+              {standaloneOpExEntries.length === 0 ? (
+                <div className="p-5 text-xs text-slate-400 leading-relaxed">
+                  No standalone operating expenses or supplies logged yet. Booth rent, CC fees, and
+                  consignment fees from your Trader Buck&apos;s statements are tracked under{' '}
+                  <button
+                    type="button"
+                    onClick={() => setEntryMode('monthly_statement')}
+                    className="text-cyan-300 underline font-semibold cursor-pointer"
+                  >
+                    Monthly Vendor Statements &amp; Cash Sales
+                  </button>
+                  .
+                </div>
+              ) : (
+                standaloneOpExEntries.map((e) => {
+                  const opExAmt = getStandaloneOpExTotal(e);
+                  const catLabel =
+                    e.opExCategory === 'supplies'
+                      ? 'Line 22: Supplies'
+                      : e.opExCategory === 'rent_lease'
+                        ? 'Line 20b: Rent / Storage'
+                        : e.opExCategory === 'commissions_fees'
+                          ? 'Line 10: Fees'
+                          : 'Line 27a: Other';
+                  return (
+                    <div
+                      key={e.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-white">{e.batchName}</span>
+                          <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-400/35 text-rose-200 text-[10px] font-bold">
+                            {catLabel}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            {e.dateReconciled?.slice(0, 10)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Deductible Expense:{' '}
+                          <strong className="text-rose-300">-${opExAmt.toFixed(2)}</strong>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void deleteSalesExpenseEntry(e.id)}
+                        className="p-2 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-300 self-start sm:self-center cursor-pointer"
+                        aria-label="Delete expense entry"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
       )}
 
