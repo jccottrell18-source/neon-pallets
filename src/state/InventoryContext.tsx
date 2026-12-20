@@ -29,6 +29,7 @@ import {
   STORE_NAMES,
 } from '../db/indexedDb';
 import {
+  applyPriceChangeTimestamp,
   DEFAULT_APP_SETTINGS,
   ensureSoldDate,
   getItemRootId,
@@ -315,7 +316,10 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
   const upsertItems = useCallback(
     async (incoming: PalletItem[]) => {
       if (!incoming.length) return;
-      const normalized = incoming.map(enforceItemLifecycle);
+      const existingById = new Map(stateRef.current.items.map((it) => [it.id, it]));
+      const normalized = incoming.map((raw) =>
+        applyPriceChangeTimestamp(existingById.get(raw.id), enforceItemLifecycle(raw))
+      );
       await putManyInStore(STORE_NAMES.items, normalized);
       setItems((prev) => {
         const map = new Map(prev.map((it) => [it.id, it]));
@@ -331,7 +335,8 @@ export function InventoryProvider({ children }: { children: ReactNode }) {
 
   const updateItem = useCallback(
     async (item: PalletItem) => {
-      const normalized = enforceItemLifecycle(item);
+      const existing = stateRef.current.items.find((it) => it.id === item.id);
+      const normalized = applyPriceChangeTimestamp(existing, enforceItemLifecycle(item));
       await putOneInStore(STORE_NAMES.items, normalized);
       setItems((prev) => {
         const idx = prev.findIndex((it) => it.id === normalized.id);

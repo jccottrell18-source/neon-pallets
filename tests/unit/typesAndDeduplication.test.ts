@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyPriceChangeTimestamp,
   areSiblingItems,
   cleanAndDeduplicateItems,
   ensureSoldDate,
   getBaseSku,
+  getDaysSincePriceActivity,
   getItemRootId,
+  isItemStale,
   normalizeItemCategory,
   rawNormalizeBoothForKey,
   type PalletItem,
@@ -102,5 +105,51 @@ describe('types & booth-aware deduplication', () => {
     const a = makeItem({ id: 'x-1', rootId: 'x-1' });
     const b = makeItem({ id: 'x-1-sold', rootId: 'x-1', status: 'Sold', sku: '2953-20-SOLD' });
     expect(areSiblingItems(a, b)).toBe(true);
+  });
+
+  it('resets the Stale 30d+ clock when asking price changes, but not on non-price edits', () => {
+    const nowMs = Date.parse('2026-12-19T12:00:00.000Z');
+    const oldAdded = '2026-11-01T12:00:00.000Z'; // 48 days ago
+    const recentMarkdown = '2026-12-15T12:00:00.000Z'; // 4 days ago
+
+    // Old item never updated -> Stale (48 days)
+    const untouchedOld = makeItem({
+      dateAdded: oldAdded,
+      dateUpdated: oldAdded,
+      resaleValue: 100,
+    });
+    expect(getDaysSincePriceActivity(untouchedOld, nowMs)).toBe(48);
+    expect(isItemStale(untouchedOld, 30, nowMs)).toBe(true);
+
+    // Legacy item already marked down 4 days ago (before priceUpdatedAt existed) -> NOT stale
+    const legacyMarkedDown = makeItem({
+      dateAdded: oldAdded,
+      dateUpdated: recentMarkdown,
+      resaleValue: 65,
+    });
+    expect(getDaysSincePriceActivity(legacyMarkedDown, nowMs)).toBe(4);
+    expect(isItemStale(legacyMarkedDown, 30, nowMs)).toBe(false);
+
+    // Non-price edit (e.g. booth transfer) on an untouched 48-day item keeps its stale clock at Nov 1
+    const boothMoved = applyPriceChangeTimestamp(
+      untouchedOld,
+      { ...untouchedOld, boothNumber: '713-LAF', dateUpdated: recentMarkdown },
+      recentMarkdown
+    );
+    expect(boothMoved.priceUpdatedAt).toBe(oldAdded);
+    expect(isItemStale(boothMoved, 30, nowMs)).toBe(true);
+
+    // Price change on the same item stamps priceUpdatedAt to Dec 15 and clears Stale status
+    const repriced = applyPriceChangeTimestamp(
+      boothMoved,
+      { ...boothMoved, resaleValue: 75, dateUpdated: recentMarkdown },
+      recentMarkdown
+    );
+    expect(repriced.priceUpdatedAt).toBe(recentMarkdown);
+    expect(getDaysSincePriceActivity(repriced, nowMs)).toBe(4);
+    expect(isItemStale(repriced, 30, nowMs)).toBe(false);
+
+    // Non-Active items are never stale
+    expect(isItemStale({ ...untouchedOld, status: 'Sold' }, 30, nowMs)).toBe(false);
   });
 });

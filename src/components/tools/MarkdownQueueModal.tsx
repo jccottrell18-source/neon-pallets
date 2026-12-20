@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useInventory } from '../../state/InventoryContext';
-import type { PalletItem } from '../../types';
+import { getDaysSincePriceActivity, type PalletItem } from '../../types';
 import { getCostProfitFloor } from '../../utils/bulkPriceHelper';
 import { getRenderableImageSrc, parseImageUrls } from '../../utils/imageUtils';
 import NumericInput from '../layout/NumericInput';
@@ -43,11 +43,7 @@ type MarkdownStrategy =
   | 'custom_msrp';
 
 export function getDaysInStock(item: PalletItem): number {
-  const dateStr = item.dateAdded || item.dateUpdated;
-  if (!dateStr) return 0;
-  const parsed = new Date(dateStr).getTime();
-  if (!Number.isFinite(parsed)) return 0;
-  return Math.max(0, Math.floor((Date.now() - parsed) / (1000 * 60 * 60 * 24)));
+  return getDaysSincePriceActivity(item);
 }
 
 export default function MarkdownQueueModal({

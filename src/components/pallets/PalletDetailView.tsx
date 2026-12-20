@@ -33,6 +33,7 @@ import {
   ensureSoldDate,
   getBaseSku,
   getStatusSkuSuffix,
+  isItemStale,
   type ItemStatus,
   type Pallet,
   type PalletDocument,
@@ -81,13 +82,6 @@ export interface PalletDetailViewProps {
 
 type StatusTab = 'All' | 'Active' | 'Sold' | 'Stolen' | 'Damaged' | 'Multiples' | 'Stale 30d+';
 type SortField = 'dateAdded' | 'sku' | 'msrp' | 'resaleValue';
-
-function daysSince(iso?: string): number {
-  if (!iso) return 0;
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return 0;
-  return Math.max(0, Math.floor((Date.now() - ts) / 86_400_000));
-}
 
 export default function PalletDetailView({
   palletId,
@@ -178,7 +172,7 @@ export default function PalletDetailView({
       if (statusTab === 'Multiples') {
         if ((Number(it.quantity) || 1) <= 1) return false;
       } else if (statusTab === 'Stale 30d+') {
-        if (it.status !== 'Active' || daysSince(it.dateAdded) < 30) return false;
+        if (!isItemStale(it)) return false;
       } else if (statusTab !== 'All' && it.status !== statusTab) {
         return false;
       }

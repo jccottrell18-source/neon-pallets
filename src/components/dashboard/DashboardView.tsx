@@ -39,6 +39,7 @@ import {
   getBaseSku,
   getItemRootId,
   getStatusSkuSuffix,
+  isItemStale,
   type ItemStatus,
   type Pallet,
   type PalletDocument,
@@ -104,13 +105,6 @@ export interface DashboardViewProps {
   onOpenTagPrint: (filter?: 'active' | 'unprinted' | 'recent' | 'all', selectedIds?: string[]) => void;
   onOpenMarkdownQueue: (boothFilter?: string) => void;
   onOpenAudits: () => void;
-}
-
-function daysSince(iso?: string): number {
-  if (!iso) return 0;
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return 0;
-  return Math.max(0, Math.floor((Date.now() - ts) / 86_400_000));
 }
 
 export default function DashboardView({
@@ -230,7 +224,7 @@ export default function DashboardView({
       } else if (item.status === 'Active') {
         projectedActiveValue += resale * qty;
         activeUnits += qty;
-        if (daysSince(item.dateAdded) >= 30) staleUnits += qty;
+        if (isItemStale(item)) staleUnits += qty;
       } else if (item.status === 'Stolen' || item.status === 'Lost') {
         stolenUnits += qty;
         shrinkageLoss += cogs * qty;
@@ -448,7 +442,7 @@ export default function DashboardView({
   const invStatusItems = useMemo(() => {
     return items.filter((it) => {
       if (invStatus === 'Stale') {
-        return it.status === 'Active' && daysSince(it.dateAdded) >= 30;
+        return isItemStale(it);
       }
       return invStatus === 'All' || it.status === invStatus;
     });
@@ -650,7 +644,7 @@ export default function DashboardView({
     const preselected = items
       .filter((it) => {
         if (nextStatus === 'Stale') {
-          if (it.status !== 'Active' || daysSince(it.dateAdded) < 30) return false;
+          if (!isItemStale(it)) return false;
         } else if (nextStatus !== 'All' && it.status !== nextStatus) {
           return false;
         }
@@ -1269,6 +1263,7 @@ export default function DashboardView({
         <button
           type="button"
           onClick={() => onOpenMarkdownQueue()}
+          title="Active units with no price adjustment in 30+ days (repricing resets the 30-day clock)"
           className="rounded-2xl border border-amber-400/25 bg-[#11182c] hover:border-amber-400/50 p-3.5 text-left transition-colors cursor-pointer"
         >
           <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300 flex items-center justify-between">

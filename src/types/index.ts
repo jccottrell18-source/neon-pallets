@@ -16,6 +16,7 @@ export interface PalletItem {
   driveFileId: string | null; // Google Drive file ID
   dateAdded: string;
   dateUpdated: string;
+  priceUpdatedAt?: string; // ISO timestamp when asking price (resaleValue) last changed; resets the Stale 30d+ clock
   dateSold?: string; // ISO timestamp when item was marked Sold (for multi-year Schedule C accuracy)
   fleaMarketNotes: string; // Extra details on label for booth staff (e.g. "Firm Price", "In Box")
   boothNumber?: string; // Booth location e.g. "713", "713-CRA", "713-LAF"
@@ -711,6 +712,8 @@ export function cleanAndDeduplicateItems(itemsList: PalletItem[]): PalletItem[] 
             ? `${existing.auditNotes} | ${item.auditNotes}`
             : existing.auditNotes || item.auditNotes,
         tagPrintedAt: primaryRecord.tagPrintedAt || item.tagPrintedAt || existing.tagPrintedAt,
+        priceUpdatedAt:
+          primaryRecord.priceUpdatedAt || item.priceUpdatedAt || existing.priceUpdatedAt,
         policeReportNumber:
           primaryRecord.policeReportNumber || item.policeReportNumber || existing.policeReportNumber,
         policeReportUrl:
@@ -739,4 +742,81 @@ export function ensureUniqueItemIds(itemsList: PalletItem[]): PalletItem[] {
     seenIds.add(uniqueId);
     return { ...item, id: uniqueId, rootId };
   });
+}
+
+/**
+ * Returns the ISO timestamp that governs an item's Stale 30d+ clock:
+ * - Uses explicit `priceUpdatedAt` whenever recorded (so non-price edits never falsely reset stale status).
+ * - For legacy items edited before `priceUpdatedAt` existed, falls back to the newer of `dateUpdated` and `dateAdded`.
+ */
+export function getStaleClockTimestamp(
+  item: Pick<PalletItem, 'dateAdded' | 'dateUpdated' | 'priceUpdatedAt'>
+): string {
+  if (item.priceUpdatedAt && Number.isFinite(Date.parse(item.priceUpdatedAt))) {
+    return item.priceUpdatedAt;
+  }
+  const addTs = item.dateAdded ? Date.parse(item.dateAdded) : Number.NaN;
+  const updTs = item.dateUpdated ? Date.parse(item.dateUpdated) : Number.NaN;
+  if (Number.isFinite(updTs) && (!Number.isFinite(addTs) || updTs > addTs)) {
+    return item.dateUpdated;
+  }
+  return item.dateAdded || item.dateUpdated || '';
+}
+
+/**
+ * Days elapsed since the item was added or last had its asking price adjusted.
+ */
+export function getDaysSincePriceActivity(
+  item: Pick<PalletItem, 'dateAdded' | 'dateUpdated' | 'priceUpdatedAt'>,
+  nowMs = Date.now()
+): number {
+  const iso = getStaleClockTimestamp(item);
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, Math.floor((nowMs - ts) / 86_400_000));
+}
+
+/**
+ * True when an Active item has gone `thresholdDays` (default 30) without being added or repriced.
+ */
+export function isItemStale(
+  item: Pick<PalletItem, 'status' | 'dateAdded' | 'dateUpdated' | 'priceUpdatedAt'>,
+  thresholdDays = 30,
+  nowMs = Date.now()
+): boolean {
+  if (item.status !== 'Active') return false;
+  return getDaysSincePriceActivity(item, nowMs) >= thresholdDays;
+}
+
+/**
+ * Stamps `priceUpdatedAt` whenever an item's asking price (`resaleValue`) changes, resetting
+ * its Stale 30d+ clock. Preserves the prior price clock on non-price edits (e.g. booth moves or notes).
+ */
+export function applyPriceChangeTimestamp(
+  existing: PalletItem | undefined,
+  next: PalletItem,
+  nowIso?: string
+): PalletItem {
+  const stamp = nowIso || next.dateUpdated || new Date().toISOString();
+  if (!existing) {
+    return {
+      ...next,
+      priceUpdatedAt: next.priceUpdatedAt || getStaleClockTimestamp(next) || stamp,
+    };
+  }
+  const prevPrice = Number(existing.resaleValue) || 0;
+  const nextPrice = Number(next.resaleValue) || 0;
+  if (Math.abs(nextPrice - prevPrice) >= 0.01) {
+    return {
+      ...next,
+      priceUpdatedAt: stamp,
+    };
+  }
+  const preserved =
+    existing.priceUpdatedAt || next.priceUpdatedAt || getStaleClockTimestamp(existing) || stamp;
+  return {
+    ...next,
+    priceUpdatedAt: preserved,
+  };
 }
