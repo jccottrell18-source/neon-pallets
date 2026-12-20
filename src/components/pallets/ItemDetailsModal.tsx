@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
+  Banknote,
   Camera,
   Check,
   Copy,
@@ -37,6 +38,11 @@ import {
 } from '../../types';
 import { extractItemBrand } from '../../utils/brandHelper';
 import { getCostProfitFloor } from '../../utils/bulkPriceHelper';
+import { buildDirectCashSalePlan, INDIANA_SALES_TAX_RATE } from '../../utils/cashSaleHelper';
+import {
+  archiveSalesReconciliationHardCopy,
+  buildReconciliationReceiptCsv,
+} from '../../utils/salesArchiveHelper';
 import {
   applyStatusCogsTransition,
   calculateWeightedCosts,
@@ -88,6 +94,7 @@ export default function ItemDetailsModal({
     deleteItems,
     splitItem,
     upsertStore,
+    commitSalesReconciliation,
   } = useInventory();
 
   const resolvedPallet = useMemo(
@@ -95,7 +102,7 @@ export default function ItemDetailsModal({
     [pallet, pallets, item?.palletId]
   );
 
-  const [activeTab, setActiveTab] = useState<'details' | 'split' | 'listings'>('details');
+  const [activeTab, setActiveTab] = useState<'details' | 'cash_sale' | 'split' | 'listings'>('details');
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [modelNumber, setModelNumber] = useState('');
@@ -129,6 +136,14 @@ export default function ItemDetailsModal({
   const [damagedQty, setDamagedQty] = useState(0);
   const [splitSoldUnitPrice, setSplitSoldUnitPrice] = useState('0');
 
+  // Direct Cash Sale state (item-level $0-fee sale synced to both Inventory & Tax Hub)
+  const [cashSellQty, setCashSellQty] = useState(1);
+  const [cashUnitPrice, setCashUnitPrice] = useState(0);
+  const [cashIncludesTax, setCashIncludesTax] = useState(false);
+  const [cashChannel, setCashChannel] = useState('Facebook Marketplace / Cash');
+  const [cashSaleDate, setCashSaleDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [cashNotes, setCashNotes] = useState('');
+
   const [isSaving, setIsSaving] = useState(false);
   const [allowBelowProfitFloor, setAllowBelowProfitFloor] = useState(false);
   const [isGeneratingCopy, setIsGeneratingCopy] = useState(false);
@@ -158,6 +173,12 @@ export default function ItemDetailsModal({
     if (!item || !isOpen) return;
     setActiveTab('details');
     setNotice(null);
+    setCashSellQty(1);
+    setCashUnitPrice(Number(item.resaleValue) || 0);
+    setCashIncludesTax(false);
+    setCashChannel('Facebook Marketplace / Cash');
+    setCashSaleDate(new Date().toISOString().slice(0, 10));
+    setCashNotes('');
     setAllowBelowProfitFloor(false);
     setName(item.name || '');
     setSku(item.sku || '');
@@ -215,6 +236,19 @@ export default function ItemDetailsModal({
       )
     );
   }, [item, isOpen, resolvedPallet?.boothNumber, siblingItems]);
+
+  const cashSalePreview = useMemo(() => {
+    if (!item) return null;
+    return buildDirectCashSalePlan({
+      item,
+      quantity: cashSellQty,
+      unitCollectedPrice: cashUnitPrice,
+      includesSalesTax: cashIncludesTax,
+      channel: cashChannel,
+      saleDate: cashSaleDate,
+      notes: cashNotes,
+    });
+  }, [item, cashSellQty, cashUnitPrice, cashIncludesTax, cashChannel, cashSaleDate, cashNotes]);
 
   if (!item) return null;
 
@@ -380,6 +414,66 @@ export default function ItemDetailsModal({
       setNotice({
         tone: 'error',
         text: err instanceof Error ? err.message : 'Failed to save item.',
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleRecordDirectCashSale = async () => {
+    if (!item || item.status !== 'Active' || isSaving) return;
+    if (cashUnitPrice <= 0) {
+      setNotice({ tone: 'error', text: 'Enter a cash sale price greater than $0.00.' });
+      return;
+    }
+    setIsSaving(true);
+    setNotice(null);
+    try {
+      const plan = buildDirectCashSalePlan({
+        item,
+        quantity: cashSellQty,
+        unitCollectedPrice: cashUnitPrice,
+        includesSalesTax: cashIncludesTax,
+        channel: cashChannel,
+        saleDate: cashSaleDate,
+        notes: cashNotes,
+      });
+
+      await commitSalesReconciliation({
+        updatedItems: plan.updatedItems,
+        newItems: plan.newItems,
+        ledgerEntry: plan.ledgerEntry,
+        checkpointLabel: `Before Cash Sale: ${item.name} (${plan.soldQty}x)`,
+      });
+
+      try {
+        const receiptCsv = buildReconciliationReceiptCsv(plan.ledgerEntry, [
+          {
+            date: cashSaleDate,
+            sku: getBaseSku(item.sku),
+            itemName: item.name,
+            csvDescription: cashChannel,
+            qty: plan.soldQty,
+            unitPrice: plan.unitGrossExTax,
+            grossAmount: plan.grossRevenueExTax,
+            netAmount: plan.grossRevenueExTax,
+            channelOrNote: cashNotes.trim() || '$0 fees',
+          },
+        ]);
+        await archiveSalesReconciliationHardCopy({
+          ledgerEntry: plan.ledgerEntry,
+          receiptCsv,
+          receiptLines: [plan.receiptLine],
+        });
+      } catch {
+        // Non-fatal: sale is already saved in inventory & salesLedger
+      }
+
+      onClose();
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to record direct cash sale.',
       });
     } finally {
       setIsSaving(false);
@@ -628,7 +722,24 @@ export default function ItemDetailsModal({
             Cancel
           </button>
 
-          {activeTab === 'split' ? (
+          {activeTab === 'cash_sale' ? (
+            <button
+              type="button"
+              disabled={isSaving || cashUnitPrice <= 0 || item.status !== 'Active'}
+              onClick={() => void handleRecordDirectCashSale()}
+              className="px-4 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {isSaving ? (
+                <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Banknote size={14} aria-hidden="true" />
+              )}
+              <span>
+                Confirm Cash Sale ($
+                {(cashSalePreview?.grossRevenueExTax ?? 0).toFixed(2)})
+              </span>
+            </button>
+          ) : activeTab === 'split' ? (
             <button
               type="button"
               disabled={isSaving}
@@ -657,6 +768,9 @@ export default function ItemDetailsModal({
         {(
           [
             { id: 'details', label: 'Item & Photos' },
+            ...(item.status === 'Active'
+              ? [{ id: 'cash_sale' as const, label: 'Record Cash Sale ($0 Fees)' }]
+              : []),
             { id: 'split', label: `Qty Split & Shrinkage (${totalSplitQty})` },
             { id: 'listings', label: 'AI Copy & QR Tag' },
           ] as const
@@ -667,13 +781,18 @@ export default function ItemDetailsModal({
             role="tab"
             aria-selected={activeTab === t.id}
             onClick={() => setActiveTab(t.id)}
-            className={`px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+            className={`px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
               activeTab === t.id
-                ? 'bg-cyan-400/20 text-cyan-300 border border-cyan-400/40'
-                : 'bg-slate-800/70 text-slate-300 hover:text-white border border-slate-700/70'
+                ? t.id === 'cash_sale'
+                  ? 'bg-lime-400/20 text-lime-200 border border-lime-400/50'
+                  : 'bg-cyan-400/20 text-cyan-300 border border-cyan-400/40'
+                : t.id === 'cash_sale'
+                  ? 'bg-lime-400/10 text-lime-300 hover:bg-lime-400/20 border border-lime-400/35'
+                  : 'bg-slate-800/70 text-slate-300 hover:text-white border border-slate-700/70'
             }`}
           >
-            {t.label}
+            {t.id === 'cash_sale' && <Banknote size={13} aria-hidden="true" />}
+            <span>{t.label}</span>
           </button>
         ))}
       </div>
@@ -1090,6 +1209,26 @@ export default function ItemDetailsModal({
 
             {status === 'Sold' && (
               <>
+                {item.status === 'Active' && (
+                  <div className="sm:col-span-2 rounded-xl border border-lime-400/35 bg-lime-400/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-lime-200">
+                    <span>
+                      Direct cash / Facebook Marketplace sale? Log it via{' '}
+                      <strong>Record Cash Sale</strong> so it updates both Inventory and Tax Hub
+                      Statements together.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStatus(item.status);
+                        setActiveTab('cash_sale');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Banknote size={13} aria-hidden="true" />
+                      <span>Record Cash Sale</span>
+                    </button>
+                  </div>
+                )}
                 <div>
                   <label htmlFor="item-detail-sold-price" className="block text-xs font-semibold text-slate-300 mb-1">
                     Actual Sold Price ($)
@@ -1348,6 +1487,184 @@ export default function ItemDetailsModal({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {activeTab === 'cash_sale' && item.status === 'Active' && cashSalePreview && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-lime-400/35 bg-[#11182c] p-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Banknote size={16} className="text-lime-300" aria-hidden="true" />
+                  <span>Direct Cash / Off-Booth Sale ($0 Fees)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Marks {cashSalePreview.soldQty} unit{cashSalePreview.soldQty === 1 ? '' : 's'} as{' '}
+                  <strong className="text-white">Sold</strong> (auto-splitting if partial qty) and
+                  records a matching <strong className="text-lime-300">$0-fee Cash Sale</strong> in
+                  Sales History &amp; Tax Hub Statements simultaneously.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 font-mono text-[11px] font-bold shrink-0">
+                {Math.max(1, Number(item.quantity) || 1)} in stock
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="item-cash-qty"
+                  className="block text-xs font-semibold text-slate-300 mb-1"
+                >
+                  Quantity Sold (max {Math.max(1, Number(item.quantity) || 1)})
+                </label>
+                <NumericInput
+                  id="item-cash-qty"
+                  min={1}
+                  max={Math.max(1, Number(item.quantity) || 1)}
+                  allowDecimal={false}
+                  value={cashSellQty}
+                  onValueChange={(v) =>
+                    setCashSellQty(
+                      Math.min(Math.max(1, Number(item.quantity) || 1), Math.max(1, Math.round(v)))
+                    )
+                  }
+                  className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono tabular-nums text-white focus:border-lime-400 outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="item-cash-price"
+                  className="block text-xs font-semibold text-lime-300 mb-1"
+                >
+                  Unit Cash Price Received ($)
+                </label>
+                <NumericInput
+                  id="item-cash-price"
+                  min={0}
+                  value={cashUnitPrice}
+                  onValueChange={(v) => setCashUnitPrice(v)}
+                  className="w-full rounded-xl bg-slate-900 border border-lime-400/40 px-3 py-2 text-sm font-mono tabular-nums text-lime-300 font-bold focus:border-lime-400 outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="item-cash-channel"
+                  className="block text-xs font-semibold text-slate-300 mb-1"
+                >
+                  Sales Channel
+                </label>
+                <select
+                  id="item-cash-channel"
+                  value={cashChannel}
+                  onChange={(e) => setCashChannel(e.target.value)}
+                  className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white focus:border-cyan-400 outline-none"
+                >
+                  <option value="Facebook Marketplace / Cash">Facebook Marketplace / Cash</option>
+                  <option value="Local Cash Pickup">Local Cash Pickup</option>
+                  <option value="Venmo / Zelle">Venmo / Zelle</option>
+                  <option value="OfferUp / Craigslist">OfferUp / Craigslist</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="item-cash-date"
+                  className="block text-xs font-semibold text-slate-300 mb-1"
+                >
+                  Sale Date
+                </label>
+                <input
+                  id="item-cash-date"
+                  type="date"
+                  value={cashSaleDate}
+                  onChange={(e) => setCashSaleDate(e.target.value)}
+                  className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm font-mono text-white focus:border-cyan-400 outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cashIncludesTax}
+                    onChange={(e) => setCashIncludesTax(e.target.checked)}
+                    className="accent-cyan-400 w-4 h-4"
+                  />
+                  <span>
+                    Cash price includes {(INDIANA_SALES_TAX_RATE * 100).toFixed(0)}% Indiana sales
+                    tax (back out tax so Schedule C logs ex-tax Gross)
+                  </span>
+                </label>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="item-cash-notes"
+                  className="block text-xs font-semibold text-slate-300 mb-1"
+                >
+                  Optional Notes (Buyer Name / Pickup Details)
+                </label>
+                <input
+                  id="item-cash-notes"
+                  type="text"
+                  value={cashNotes}
+                  onChange={(e) => setCashNotes(e.target.value)}
+                  placeholder="e.g. Paid cash at pickup"
+                  className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white focus:border-cyan-400 outline-none"
+                />
+              </div>
+            </div>
+
+            {/* Live Cash Sale Financial Preview */}
+            <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3 grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono tabular-nums text-xs">
+              <div>
+                <div className="text-[10px] uppercase text-slate-400">
+                  {cashIncludesTax ? 'Ex-Tax Gross' : 'Gross Recorded'}
+                </div>
+                <div className="text-sm font-black text-lime-300">
+                  ${cashSalePreview.grossRevenueExTax.toFixed(2)}
+                </div>
+                {cashIncludesTax && (
+                  <div className="text-[10px] text-slate-400">
+                    Tax ${cashSalePreview.salesTaxCollected.toFixed(2)}
+                  </div>
+                )}
+              </div>
+              <div>
+                <div className="text-[10px] uppercase text-slate-400">Sold COGS</div>
+                <div className="text-sm font-bold text-cyan-300">
+                  ${cashSalePreview.totalCogs.toFixed(2)}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  ${(Number(item.costBasis) || 0).toFixed(2)}/unit
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase text-slate-400">Net Profit ($0 Fee)</div>
+                <div
+                  className={`text-sm font-black ${
+                    cashSalePreview.estNetProfit >= 0 ? 'text-emerald-300' : 'text-rose-400'
+                  }`}
+                >
+                  {cashSalePreview.estNetProfit >= 0 ? '+' : '-'}$
+                  {Math.abs(cashSalePreview.estNetProfit).toFixed(2)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase text-slate-400">After Sale</div>
+                <div className="text-sm font-bold text-white">
+                  {cashSalePreview.remainingActiveQty} Active
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {cashSalePreview.soldQty} marked Sold
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
