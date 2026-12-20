@@ -7,8 +7,13 @@ import { extractItemBrand, isItemDamaged } from '../../src/utils/brandHelper';
 import { reconcileAuditCsvList } from '../../src/utils/csvAuditReconciler';
 import {
   getDisplayImageUrl,
+  getDocumentFormatBadge,
   getRenderableImageSrc,
+  isDownloadPreferredDocument,
+  isGoogleWorkspaceShortcutFile,
   isLegacyAttachmentUrl,
+  normalizeDocumentDataUrl,
+  parseExternalDocumentLink,
   parseImageUrls,
   resolveViewableDocumentUrl,
   sanitizeExternalUrl,
@@ -378,5 +383,39 @@ Milwaukee M18 1/4 in. Hex Impact Driver,2,2953-20,$100.00`;
     expect(resolveViewableDocumentUrl('vbscript:msgbox(1)')).toBe('');
     expect(resolveViewableDocumentUrl('data:text/html,<script>alert(1)</script>')).toBe('');
     expect(resolveViewableDocumentUrl('data:image/svg+xml,<svg onload=alert(1)/>')).toBe('');
+
+    // Spreadsheet (CSV/Excel) and Google Sheets link support in Invoice Vault
+    const csvDataUrl = 'data:text/csv;base64,U0tVLE5hbWUKMSxEcmlsbA==';
+    const xlsxDataUrl =
+      'data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==';
+    expect(resolveViewableDocumentUrl(csvDataUrl)).toMatch(/^blob:/);
+    expect(resolveViewableDocumentUrl(xlsxDataUrl)).toMatch(/^blob:/);
+
+    expect(
+      normalizeDocumentDataUrl('data:application/octet-stream;base64,U0tV', 'IHO Pallets.csv')
+    ).toBe('data:text/csv;base64,U0tV');
+    expect(
+      normalizeDocumentDataUrl('data:;base64,UEs=', 'Manifest.xlsx')
+    ).toBe('data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,UEs=');
+
+    expect(isGoogleWorkspaceShortcutFile('2026-08-01_IHO_Ledger.gsheet')).toBe(true);
+    expect(isGoogleWorkspaceShortcutFile('IHO Pallets.csv')).toBe(false);
+
+    const parsedSheet = parseExternalDocumentLink(
+      'docs.google.com/spreadsheets/d/1AbCdEfGh/edit#gid=0',
+      'IHO Pallets Ledger'
+    );
+    expect(parsedSheet).toEqual({
+      url: 'https://docs.google.com/spreadsheets/d/1AbCdEfGh/edit#gid=0',
+      name: 'IHO Pallets Ledger',
+      kind: 'google_sheet',
+    });
+    expect(parseExternalDocumentLink('javascript:alert(1)')).toBeNull();
+
+    expect(getDocumentFormatBadge(parsedSheet!.url, parsedSheet!.name)).toBe('GOOGLE SHEET');
+    expect(getDocumentFormatBadge(csvDataUrl, 'IHO Pallets.csv')).toBe('CSV');
+    expect(getDocumentFormatBadge(xlsxDataUrl, 'Lot.xlsx')).toBe('EXCEL');
+    expect(isDownloadPreferredDocument(csvDataUrl, 'IHO Pallets.csv')).toBe(true);
+    expect(isDownloadPreferredDocument(parsedSheet!.url, parsedSheet!.name)).toBe(false);
   });
 });

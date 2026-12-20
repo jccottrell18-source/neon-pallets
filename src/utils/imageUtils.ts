@@ -206,11 +206,157 @@ export function sanitizeExternalUrl(url?: string | null): string {
   }
 }
 
+export const VAULT_DOCUMENT_ACCEPT = '.pdf,.csv,.xlsx,.xls,.ods,.tsv,.txt,image/*';
+
+const EXTENSION_SAFE_MIME_MAP: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.txt': 'text/plain',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+const ALLOWED_DOCUMENT_DATA_MIMES = new Set<string>([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/csv',
+  'application/csv',
+  'text/tab-separated-values',
+  'text/plain',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.oasis.opendocument.spreadsheet',
+]);
+
+export function isGoogleWorkspaceShortcutFile(fileName?: string | null): boolean {
+  const lower = String(fileName || '').trim().toLowerCase();
+  return (
+    lower.endsWith('.gsheet') ||
+    lower.endsWith('.gdoc') ||
+    lower.endsWith('.gslides') ||
+    lower.endsWith('.gform')
+  );
+}
+
+/**
+ * Ensures uploaded CSV / Excel / PDF / image data URLs carry a safe explicit MIME type
+ * even when Windows/Android browsers emit `application/octet-stream` or empty MIME headers.
+ */
+export function normalizeDocumentDataUrl(dataUrl: string, fileName: string): string {
+  const raw = String(dataUrl || '').trim();
+  if (!/^data:/i.test(raw)) return raw;
+  const commaIdx = raw.indexOf(',');
+  if (commaIdx === -1) return raw;
+  const header = raw.slice(5, commaIdx);
+  const currentMime = (header.split(';')[0] || '').trim().toLowerCase();
+  const extMatch = String(fileName || '').trim().toLowerCase().match(/(\.[a-z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : '';
+  const inferredMime = ext ? EXTENSION_SAFE_MIME_MAP[ext] : '';
+
+  if (
+    inferredMime &&
+    (!currentMime ||
+      currentMime === 'application/octet-stream' ||
+      (ext === '.csv' && currentMime === 'application/vnd.ms-excel'))
+  ) {
+    const isBase64 = /;base64/i.test(header);
+    const payload = raw.slice(commaIdx + 1);
+    return `data:${inferredMime}${isBase64 ? ';base64' : ''},${payload}`;
+  }
+  return raw;
+}
+
+export function parseExternalDocumentLink(
+  rawUrl: string,
+  customName?: string
+): { url: string; name: string; kind: 'google_sheet' | 'google_drive' | 'web' } | null {
+  let candidate = String(rawUrl || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!candidate) return null;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(candidate) && /^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  const safeUrl = sanitizeExternalUrl(candidate);
+  if (!safeUrl) return null;
+
+  let kind: 'google_sheet' | 'google_drive' | 'web' = 'web';
+  let defaultName = 'Linked Invoice Document';
+  try {
+    const parsed = new URL(safeUrl);
+    const host = parsed.hostname.toLowerCase();
+    const pathLower = parsed.pathname.toLowerCase();
+    if (host.includes('docs.google.com') && pathLower.includes('/spreadsheets')) {
+      kind = 'google_sheet';
+      defaultName = 'Google Sheet Invoice';
+    } else if (host.includes('drive.google.com') || host.includes('docs.google.com')) {
+      kind = 'google_drive';
+      defaultName = 'Google Drive Document';
+    } else {
+      const lastSeg = parsed.pathname.split('/').filter(Boolean).pop();
+      defaultName = lastSeg ? decodeURIComponent(lastSeg) : parsed.hostname;
+    }
+  } catch {
+    // fallback to defaultName
+  }
+
+  const label = String(customName || '').trim() || defaultName;
+  return { url: safeUrl, name: label, kind };
+}
+
+export function getDocumentFormatBadge(
+  docUrl: string,
+  fileName?: string
+): 'GOOGLE SHEET' | 'DRIVE' | 'PDF' | 'CSV' | 'EXCEL' | 'IMAGE' | 'LINK' | 'FILE' {
+  const urlLower = String(docUrl || '').trim().toLowerCase();
+  const nameLower = String(fileName || '').trim().toLowerCase();
+  if (urlLower.includes('docs.google.com/spreadsheets')) return 'GOOGLE SHEET';
+  if (urlLower.includes('drive.google.com') || urlLower.includes('docs.google.com')) return 'DRIVE';
+  if (urlLower.startsWith('http://') || urlLower.startsWith('https://')) return 'LINK';
+  if (urlLower.startsWith('data:application/pdf') || nameLower.endsWith('.pdf')) return 'PDF';
+  if (
+    urlLower.startsWith('data:text/csv') ||
+    urlLower.startsWith('data:application/csv') ||
+    nameLower.endsWith('.csv') ||
+    nameLower.endsWith('.tsv')
+  ) {
+    return 'CSV';
+  }
+  if (
+    urlLower.includes('spreadsheetml') ||
+    urlLower.startsWith('data:application/vnd.ms-excel') ||
+    urlLower.includes('opendocument.spreadsheet') ||
+    nameLower.endsWith('.xlsx') ||
+    nameLower.endsWith('.xls') ||
+    nameLower.endsWith('.ods')
+  ) {
+    return 'EXCEL';
+  }
+  if (urlLower.startsWith('data:image/') || /\.(png|jpe?g|webp|gif)$/i.test(nameLower)) {
+    return 'IMAGE';
+  }
+  return 'FILE';
+}
+
+export function isDownloadPreferredDocument(docUrl: string, fileName?: string): boolean {
+  const badge = getDocumentFormatBadge(docUrl, fileName);
+  return badge === 'CSV' || badge === 'EXCEL' || badge === 'FILE';
+}
+
 export function resolveViewableDocumentUrl(rawUrl: string): string {
   const url = (rawUrl || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
   if (!url) return '';
 
-  // Allow ONLY http(s), blob:, and safe image/PDF data URIs (never javascript:, vbscript:, data:text/html, data:image/svg+xml)
+  // Allow ONLY http(s), blob:, and safe image/PDF/spreadsheet data URIs (never javascript:, vbscript:, data:text/html, data:image/svg+xml)
   if (/^https?:\/\//i.test(url)) {
     try {
       const parsed = new URL(url);
@@ -231,15 +377,7 @@ export function resolveViewableDocumentUrl(rawUrl: string): string {
     if (commaIdx === -1) return '';
     const header = url.slice(5, commaIdx);
     const mime = (header.split(';')[0] || '').trim().toLowerCase();
-    const ALLOWED_DATA_MIMES = new Set([
-      'image/png',
-      'image/jpeg',
-      'image/jpg',
-      'image/webp',
-      'image/gif',
-      'application/pdf',
-    ]);
-    if (!ALLOWED_DATA_MIMES.has(mime)) {
+    if (!ALLOWED_DOCUMENT_DATA_MIMES.has(mime)) {
       return '';
     }
     const isBase64 = /;base64/i.test(header);
@@ -254,6 +392,54 @@ export function resolveViewableDocumentUrl(rawUrl: string): string {
   } catch {
     return '';
   }
+}
+
+export function openOrDownloadVaultDocument(
+  rawUrl: string,
+  fileName: string,
+  mode: 'open' | 'download' = 'open'
+): boolean {
+  const resolved = resolveViewableDocumentUrl(rawUrl);
+  if (!resolved) return false;
+  const isBlobUrl = resolved.startsWith('blob:');
+
+  if (/^https?:\/\//i.test(resolved)) {
+    window.open(resolved, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+
+  const shouldDownload = mode === 'download' || isDownloadPreferredDocument(rawUrl, fileName);
+  if (shouldDownload) {
+    const a = document.createElement('a');
+    a.href = resolved;
+    a.download = fileName || 'document';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } else {
+    const win = window.open(resolved, '_blank', 'noopener,noreferrer');
+    if (!win) {
+      const a = document.createElement('a');
+      a.href = resolved;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+  }
+
+  if (isBlobUrl) {
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(resolved);
+      } catch {
+        // ignore
+      }
+    }, 60000);
+  }
+  return true;
 }
 
 export function readFileAsDataUrl(file: Blob): Promise<string> {

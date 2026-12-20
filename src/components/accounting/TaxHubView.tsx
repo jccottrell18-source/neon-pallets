@@ -7,6 +7,7 @@ import {
   FileText,
   Home,
   Landmark,
+  Link2,
   Loader2,
   Navigation,
   Package,
@@ -42,9 +43,15 @@ import {
 import { getPalletLandedCostBreakdown } from '../../utils/costCalculator';
 import { formatBoothOptionLabel, normalizeBoothNumber } from '../../utils/storeDirectory';
 import {
+  VAULT_DOCUMENT_ACCEPT,
+  getDocumentFormatBadge,
+  isDownloadPreferredDocument,
+  isGoogleWorkspaceShortcutFile,
   isLegacyAttachmentUrl,
+  normalizeDocumentDataUrl,
+  openOrDownloadVaultDocument,
+  parseExternalDocumentLink,
   readFileAsDataUrl,
-  resolveViewableDocumentUrl,
 } from '../../utils/imageUtils';
 
 type TaxHubTab = 'schedule_c' | 'statements' | 'mileage' | 'vault';
@@ -122,6 +129,12 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
   const [editingTripId, setEditingTripId] = useState<string | null>(null);
   const [isCalcRoute, setIsCalcRoute] = useState<boolean>(false);
   const [routeError, setRouteError] = useState<string | null>(null);
+
+  // Invoice & Statement Vault controls
+  const [linkModalPalletId, setLinkModalPalletId] = useState<string | null>(null);
+  const [linkDocName, setLinkDocName] = useState<string>('');
+  const [linkDocUrl, setLinkDocUrl] = useState<string>('');
+  const [confirmDeleteDocKey, setConfirmDeleteDocKey] = useState<string | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -386,19 +399,105 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
     docType: PalletDocument['docType']
   ) => {
     if (!file) return;
-    const dataUrl = await readFileAsDataUrl(file);
+    if (isGoogleWorkspaceShortcutFile(file.name)) {
+      setLinkModalPalletId(pallet.id);
+      setLinkDocName(file.name.replace(/\.(gsheet|gdoc|gslides|gform)$/i, ''));
+      setLinkDocUrl('');
+      setNotice({
+        tone: 'warn',
+        text: `"${file.name}" is a Google Drive cloud shortcut and cannot be read directly by the browser. Paste its Google Sheet share link below, or export it as CSV/XLSX to upload.`,
+      });
+      return;
+    }
+    try {
+      const rawDataUrl = await readFileAsDataUrl(file);
+      const dataUrl = normalizeDocumentDataUrl(rawDataUrl, file.name);
+      const newDoc: PalletDocument = {
+        id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        url: dataUrl,
+        docType,
+        uploadedAt: new Date().toISOString(),
+      };
+      await updatePallet({
+        ...pallet,
+        invoiceDocuments: [...(pallet.invoiceDocuments || []), newDoc],
+      });
+      setNotice({ tone: 'ok', text: `Attached "${file.name}" to ${pallet.name}.` });
+    } catch {
+      setNotice({
+        tone: 'err',
+        text: `Could not read "${file.name}". If it is a Google Sheet shortcut on Drive, use "Link Google Sheet" instead.`,
+      });
+    }
+  };
+
+  const handleAttachVaultLink = async (pallet: Pallet) => {
+    const parsed = parseExternalDocumentLink(linkDocUrl, linkDocName);
+    if (!parsed) {
+      setNotice({
+        tone: 'warn',
+        text: 'Enter a valid Google Sheets, Google Drive, or https:// document link.',
+      });
+      return;
+    }
     const newDoc: PalletDocument = {
       id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: file.name,
-      url: dataUrl,
-      docType,
+      name: parsed.name,
+      url: parsed.url,
+      docType: 'invoice',
       uploadedAt: new Date().toISOString(),
     };
     await updatePallet({
       ...pallet,
       invoiceDocuments: [...(pallet.invoiceDocuments || []), newDoc],
     });
-    setNotice({ tone: 'ok', text: `Attached "${file.name}" to ${pallet.name}.` });
+    setLinkModalPalletId(null);
+    setLinkDocName('');
+    setLinkDocUrl('');
+    setNotice({ tone: 'ok', text: `Linked "${parsed.name}" to ${pallet.name}.` });
+  };
+
+  const handleDeleteVaultDoc = async (pallet: Pallet, doc: PalletDocument) => {
+    const nextDocs = (pallet.invoiceDocuments || []).filter((d) => d.id !== doc.id);
+    await updatePallet({
+      ...pallet,
+      invoiceDocuments: nextDocs,
+    });
+    setConfirmDeleteDocKey(null);
+    setNotice({ tone: 'ok', text: `Removed "${doc.name}" from ${pallet.name}.` });
+  };
+
+  const legacyVaultDocCount = useMemo(
+    () =>
+      pallets.reduce(
+        (sum, pal) =>
+          sum + (pal.invoiceDocuments || []).filter((d) => isLegacyAttachmentUrl(d.url)).length,
+        0
+      ),
+    [pallets]
+  );
+
+  const handleRemoveAllLegacyVaultDocs = async () => {
+    let removed = 0;
+    for (const pal of pallets) {
+      const existing = pal.invoiceDocuments || [];
+      const kept = existing.filter((d) => !isLegacyAttachmentUrl(d.url));
+      if (kept.length !== existing.length) {
+        removed += existing.length - kept.length;
+        await updatePallet({
+          ...pal,
+          invoiceDocuments: kept,
+        });
+      }
+    }
+    setConfirmDeleteDocKey(null);
+    if (removed > 0) {
+      setNotice({
+        tone: 'ok',
+        text: `Removed ${removed} legacy invoice reference${removed === 1 ? '' : 's'} from the Vault.`,
+      });
+    }
   };
 
   const totalDocs =
@@ -1243,14 +1342,33 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
       {/* TAB 4: INVOICE & STATEMENT VAULT */}
       {activeTab === 'vault' && (
         <div className="space-y-4">
+          <div className="neon-panel rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+            <div className="text-slate-300 leading-relaxed">
+              <strong className="text-white">Supported Vault Formats:</strong> PDF, CSV, Excel (
+              <span className="font-mono text-cyan-200">.xlsx / .xls</span>), Photos, and direct{' '}
+              <span className="text-lime-300 font-semibold">Google Sheets / Drive links</span>.
+            </div>
+            {legacyVaultDocCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleRemoveAllLegacyVaultDocs()}
+                className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-bold inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-center shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Remove All Legacy Refs ({legacyVaultDocCount})</span>
+              </button>
+            )}
+          </div>
+
           {pallets.map((pal) => {
             const breakdown = getPalletLandedCostBreakdown(pal);
             const docs = pal.invoiceDocuments || [];
+            const isLinkingThisPallet = linkModalPalletId === pal.id;
             return (
               <div key={pal.id} className="neon-panel rounded-2xl p-4 space-y-3 text-xs">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-bold text-white">{pal.name}</div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-white break-words">{pal.name}</div>
                     <div className="text-slate-400">
                       Landed Cost: <strong className="text-cyan-300">${breakdown.totalLandedCost.toFixed(2)}</strong>{' '}
                       (Merch ${breakdown.merchandisePrice.toFixed(2)} + Prem $
@@ -1258,20 +1376,84 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
                       {breakdown.inboundFreight.toFixed(2)})
                     </div>
                   </div>
-                  <label className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 font-bold inline-flex items-center gap-1.5 cursor-pointer self-start">
-                    <Paperclip className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Attach Invoice / Receipt</span>
-                    <input
-                      type="file"
-                      accept=".pdf,image/*,.csv"
-                      className="hidden"
-                      onChange={(e) => {
-                        void handleUploadVaultDoc(pal, e.target.files?.[0], 'invoice');
-                        e.target.value = '';
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <label className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 font-bold inline-flex items-center gap-1.5 cursor-pointer">
+                      <Paperclip className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Attach PDF / CSV / Excel</span>
+                      <input
+                        type="file"
+                        accept={VAULT_DOCUMENT_ACCEPT}
+                        className="hidden"
+                        onChange={(e) => {
+                          void handleUploadVaultDoc(pal, e.target.files?.[0], 'invoice');
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isLinkingThisPallet) {
+                          setLinkModalPalletId(null);
+                        } else {
+                          setLinkModalPalletId(pal.id);
+                          setLinkDocName('');
+                          setLinkDocUrl('');
+                        }
                       }}
-                    />
-                  </label>
+                      className="px-3 py-1.5 rounded-xl bg-lime-500/15 hover:bg-lime-500/25 border border-lime-400/35 text-lime-200 font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Link Google Sheet</span>
+                    </button>
+                  </div>
                 </div>
+
+                {isLinkingThisPallet && (
+                  <div className="rounded-xl bg-slate-900/90 border border-lime-400/35 p-3 space-y-2.5">
+                    <div className="text-[11px] font-bold text-lime-200">
+                      Attach Google Sheet or Drive Invoice Link
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={linkDocName}
+                        onChange={(e) => setLinkDocName(e.target.value)}
+                        placeholder="Label (optional, e.g. IHO Pallets Ledger)"
+                        aria-label="Document label"
+                        className="w-full min-w-0 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                      />
+                      <input
+                        type="url"
+                        value={linkDocUrl}
+                        onChange={(e) => setLinkDocUrl(e.target.value)}
+                        placeholder="Paste Google Sheets or Drive URL (https://docs.google.com/...)"
+                        aria-label="Google Sheet or document URL"
+                        className="w-full min-w-0 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLinkModalPalletId(null);
+                          setLinkDocName('');
+                          setLinkDocUrl('');
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleAttachVaultLink(pal)}
+                        className="px-3.5 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 font-extrabold cursor-pointer"
+                      >
+                        Save Link
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {docs.length === 0 ? (
                   <p className="text-slate-500">No documents attached to this pallet yet.</p>
@@ -1279,31 +1461,111 @@ export default function TaxHubView({ initialTab = 'schedule_c' }: TaxHubViewProp
                   <ul className="divide-y divide-slate-800 border border-slate-800 rounded-xl">
                     {docs.map((doc) => {
                       const legacy = isLegacyAttachmentUrl(doc.url);
+                      const docKey = `${pal.id}:${doc.id}`;
+                      const isConfirmingDelete = confirmDeleteDocKey === docKey;
+                      const badge = legacy ? null : getDocumentFormatBadge(doc.url, doc.name);
+                      const preferDownload = !legacy && isDownloadPreferredDocument(doc.url, doc.name);
+                      const isExternalHttp = !legacy && /^https?:\/\//i.test((doc.url || '').trim());
                       return (
                         <li
                           key={doc.id}
-                          className="p-2.5 flex items-center justify-between gap-2"
+                          className="p-2.5 flex flex-wrap items-center justify-between gap-2"
                         >
-                          <div className="min-w-0 flex items-center gap-2">
+                          <div className="min-w-0 flex-1 flex items-center gap-2">
                             <FileText className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
                             <span className="text-white font-semibold truncate">{doc.name}</span>
-                            {legacy && (
+                            {legacy ? (
                               <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-amber-200 text-[10px] font-bold shrink-0">
                                 Legacy Attachment Reference
                               </span>
+                            ) : badge ? (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 border ${
+                                  badge === 'GOOGLE SHEET'
+                                    ? 'bg-lime-500/15 border-lime-400/35 text-lime-200'
+                                    : badge === 'CSV' || badge === 'EXCEL'
+                                      ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                                      : 'bg-slate-800 border-slate-700 text-slate-300'
+                                }`}
+                              >
+                                {badge}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!legacy && doc.url && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const ok = openOrDownloadVaultDocument(
+                                      doc.url,
+                                      doc.name,
+                                      preferDownload ? 'download' : 'open'
+                                    );
+                                    if (!ok) {
+                                      setNotice({
+                                        tone: 'err',
+                                        text: `Unable to open "${doc.name}". Try re-uploading as PDF, CSV, Excel, or a Google Sheet link.`,
+                                      });
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  {preferDownload ? (
+                                    <>
+                                      <Download className="w-3 h-3" aria-hidden="true" />
+                                      <span>Download</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span>Open</span>
+                                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                                    </>
+                                  )}
+                                </button>
+                                {!preferDownload && !isExternalHttp && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Download ${doc.name}`}
+                                    title={`Download ${doc.name}`}
+                                    onClick={() => openOrDownloadVaultDocument(doc.url, doc.name, 'download')}
+                                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                                  >
+                                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {isConfirmingDelete ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteVaultDoc(pal, doc)}
+                                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] cursor-pointer"
+                                >
+                                  Remove
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteDocKey(null)}
+                                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-[11px] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`Delete ${doc.name}`}
+                                title={`Delete ${doc.name}`}
+                                onClick={() => setConfirmDeleteDocKey(docKey)}
+                                className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-600/80 text-slate-300 hover:text-white cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
                             )}
                           </div>
-                          {!legacy && doc.url && (
-                            <a
-                              href={resolveViewableDocumentUrl(doc.url)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-cyan-300 hover:underline inline-flex items-center gap-1 shrink-0"
-                            >
-                              <span>Open</span>
-                              <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                            </a>
-                          )}
                         </li>
                       );
                     })}

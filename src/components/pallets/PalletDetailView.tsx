@@ -14,6 +14,7 @@ import {
   FolderInput,
   Grid,
   Layers,
+  Link2,
   Loader2,
   Paperclip,
   Plus,
@@ -50,12 +51,18 @@ import {
   isUnsalvageableCondition,
 } from '../../utils/costCalculator';
 import {
+  VAULT_DOCUMENT_ACCEPT,
   compressFileForIntakeSinglePass,
+  getDocumentFormatBadge,
   getRenderableImageSrc,
+  isDownloadPreferredDocument,
+  isGoogleWorkspaceShortcutFile,
   isLegacyAttachmentUrl,
+  normalizeDocumentDataUrl,
+  openOrDownloadVaultDocument,
+  parseExternalDocumentLink,
   parseImageUrls,
   readFileAsDataUrl,
-  resolveViewableDocumentUrl,
 } from '../../utils/imageUtils';
 import {
   consolidatePalletDuplicates,
@@ -133,6 +140,9 @@ export default function PalletDetailView({
   const [editOther, setEditOther] = useState('0');
   const [editDocs, setEditDocs] = useState<PalletDocument[]>([]);
   const [newDocType, setNewDocType] = useState<PalletDocument['docType']>('invoice');
+  const [showDocLinkInput, setShowDocLinkInput] = useState(false);
+  const [docLinkName, setDocLinkName] = useState('');
+  const [docLinkUrl, setDocLinkUrl] = useState('');
   const [zeroWeightDamaged, setZeroWeightDamaged] = useState(true);
   const [recalcOnSave, setRecalcOnSave] = useState(false);
 
@@ -309,8 +319,19 @@ export default function PalletDetailView({
 
   const handleUploadPalletDoc = async (file: File | undefined) => {
     if (!file) return;
+    if (isGoogleWorkspaceShortcutFile(file.name)) {
+      setShowDocLinkInput(true);
+      setDocLinkName(file.name.replace(/\.(gsheet|gdoc|gslides|gform)$/i, ''));
+      setDocLinkUrl('');
+      setNotice({
+        tone: 'error',
+        text: `"${file.name}" is a Google Drive shortcut. Paste its Google Sheet share link below, or export as CSV/XLSX first.`,
+      });
+      return;
+    }
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      const rawDataUrl = await readFileAsDataUrl(file);
+      const dataUrl = normalizeDocumentDataUrl(rawDataUrl, file.name);
       const id = `doc-${Date.now()}`;
       await saveAttachmentRecord({
         id,
@@ -338,6 +359,31 @@ export default function PalletDetailView({
         text: err instanceof Error ? err.message : 'Failed to upload document.',
       });
     }
+  };
+
+  const handleAttachPalletDocLink = async () => {
+    const parsed = parseExternalDocumentLink(docLinkUrl, docLinkName);
+    if (!parsed) {
+      setNotice({
+        tone: 'error',
+        text: 'Enter a valid Google Sheets, Google Drive, or https:// link.',
+      });
+      return;
+    }
+    const newDoc: PalletDocument = {
+      id: `doc-${Date.now()}`,
+      name: parsed.name,
+      url: parsed.url,
+      docType: newDocType,
+      uploadedAt: new Date().toISOString(),
+    };
+    const nextDocs = [...editDocs, newDoc];
+    setEditDocs(nextDocs);
+    await updatePallet({ ...pallet, invoiceDocuments: nextDocs });
+    setShowDocLinkInput(false);
+    setDocLinkName('');
+    setDocLinkUrl('');
+    setNotice({ tone: 'info', text: `Linked "${parsed.name}" to lot vault.` });
   };
 
   const handleConsolidateDuplicates = async () => {
@@ -1439,7 +1485,7 @@ export default function PalletDetailView({
                 <input
                   ref={docUploadRef}
                   type="file"
-                  accept="image/*,.pdf,.csv,.xlsx"
+                  accept={VAULT_DOCUMENT_ACCEPT}
                   className="hidden"
                   onChange={(e) => {
                     void handleUploadPalletDoc(e.target.files?.[0]);
@@ -1451,10 +1497,54 @@ export default function PalletDetailView({
                   onClick={() => docUploadRef.current?.click()}
                   className="px-2.5 py-1.5 rounded-lg bg-cyan-400/15 border border-cyan-400/35 text-cyan-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <Upload size={13} /> Upload Doc
+                  <Upload size={13} /> Upload File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDocLinkInput((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-lg bg-lime-400/15 border border-lime-400/35 text-lime-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Link2 size={13} /> Link Sheet
                 </button>
               </div>
             </div>
+
+            {showDocLinkInput && (
+              <div className="rounded-xl bg-slate-900 border border-lime-400/35 p-2.5 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={docLinkName}
+                    onChange={(e) => setDocLinkName(e.target.value)}
+                    placeholder="Label (optional)"
+                    className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                  />
+                  <input
+                    type="url"
+                    value={docLinkUrl}
+                    onChange={(e) => setDocLinkUrl(e.target.value)}
+                    placeholder="https://docs.google.com/spreadsheets/..."
+                    className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowDocLinkInput(false)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAttachPalletDocLink()}
+                    className="px-3 py-1 rounded-lg bg-lime-400 text-slate-950 text-xs font-bold cursor-pointer"
+                  >
+                    Save Link
+                  </button>
+                </div>
+              </div>
+            )}
 
             {editDocs.length === 0 ? (
               <p className="text-xs text-slate-400">No documents attached to this pallet yet.</p>
@@ -1462,6 +1552,8 @@ export default function PalletDetailView({
               <div className="space-y-2">
                 {editDocs.map((doc) => {
                   const legacy = isLegacyAttachmentUrl(doc.url);
+                  const badge = legacy ? null : getDocumentFormatBadge(doc.url, doc.name);
+                  const preferDownload = !legacy && isDownloadPreferredDocument(doc.url, doc.name);
                   return (
                     <div
                       key={doc.id}
@@ -1473,6 +1565,7 @@ export default function PalletDetailView({
                           <div className="font-semibold text-white truncate">{doc.name}</div>
                           <div className="text-[10px] font-mono text-slate-400">
                             {doc.docType.toUpperCase()}
+                            {badge && ` · ${badge}`}
                             {legacy && ' · Legacy Attachment Ref'}
                           </div>
                         </div>
@@ -1483,14 +1576,19 @@ export default function PalletDetailView({
                             <Paperclip size={10} /> Legacy Ref
                           </span>
                         ) : (
-                          <a
-                            href={resolveViewableDocumentUrl(doc.url)}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-2 py-1 rounded bg-slate-800 text-cyan-300 hover:underline"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openOrDownloadVaultDocument(
+                                doc.url,
+                                doc.name,
+                                preferDownload ? 'download' : 'open'
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-slate-800 text-cyan-300 hover:underline cursor-pointer"
                           >
-                            View
-                          </a>
+                            {preferDownload ? 'Download' : 'View'}
+                          </button>
                         )}
                         <button
                           type="button"
