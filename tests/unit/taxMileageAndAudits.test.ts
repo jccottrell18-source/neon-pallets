@@ -68,6 +68,39 @@ describe('taxAccountingHelper & mileageCalculator', () => {
     expect(summary2025.soldItemsLandedCogs).toBe(62.5);
     expect(summary2025.line9CarTruckMileage).toBe(42);
     expect(summary2025.trueNetProfit).toBe(20.8);
+    expect(summary2025.revenueBasisUsed).toBe('itemized');
+
+    // When statement batches exist for the year, Auto mode prioritizes Statements (actual cash collected)
+    const summaryAutoStatements = computeScheduleCSummary({
+      pallets: SYNTHETIC_BACKUP_PAYLOAD.pallets,
+      items: SYNTHETIC_BACKUP_PAYLOAD.items,
+      salesLedger: [
+        {
+          id: 'stmt-2025-11',
+          batchName: "Trader Buck's Statement (2025-11)",
+          statementMonth: '2025-11',
+          dateReconciled: '2025-11-30T12:00:00.000Z',
+          sourceType: 'monthly_statement',
+          totalGrossSales: 110,
+          totalCcFees: 4,
+          totalConsFees: 7.15,
+          totalCommFees: 0,
+          totalRentExpenses: 0,
+          vipFee: 0,
+          suppliesExpense: 0,
+          totalOtherExpenses: 0,
+          totalNetPayout: 98.85,
+          itemSalesCount: 1,
+          matchedCount: 1,
+        },
+      ],
+      mileageLogs: [],
+      taxYear: '2025',
+      revenueBasis: 'auto',
+    });
+    expect(summaryAutoStatements.revenueBasisUsed).toBe('statements');
+    expect(summaryAutoStatements.grossReceiptsLine1).toBe(110);
+    expect(summaryAutoStatements.itemizedGrossSales).toBe(125.3);
 
     const maliciousPallet = {
       ...SYNTHETIC_BACKUP_PAYLOAD.pallets[0],

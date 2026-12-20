@@ -115,10 +115,7 @@ export function computeScheduleCSummary(params: {
   } else if (revenueBasis === 'statements') {
     revenueBasisUsed = 'statements';
   } else {
-    revenueBasisUsed =
-      statementGrossSales > itemizedGrossSales && itemizedGrossSales === 0
-        ? 'statements'
-        : 'itemized';
+    revenueBasisUsed = statementGrossSales > 0 ? 'statements' : 'itemized';
   }
 
   const grossReceiptsLine1 =
