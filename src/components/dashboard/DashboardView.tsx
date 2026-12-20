@@ -93,6 +93,7 @@ import {
   type PlannedPalletFromReceipt,
   type ReceiptGroupingMode,
 } from '../../utils/receiptSplitHelper';
+import { computeScheduleCSummary } from '../../utils/taxAccountingHelper';
 import NeonDialog from '../layout/NeonDialog';
 import NumericInput from '../layout/NumericInput';
 
@@ -121,6 +122,7 @@ export default function DashboardView({
     pallets,
     items,
     salesLedger,
+    mileageLogs,
     stores,
     settings,
     addPallet,
@@ -196,11 +198,18 @@ export default function DashboardView({
   // Quick assign unassigned items
   const [quickAssignTarget, setQuickAssignTarget] = useState(() => settings.preferredBoothNumber || '713-CRA');
 
-  // KPI Metrics
+  // KPI Metrics — shares single source of truth with Tax Hub (computeScheduleCSummary)
   const kpis = useMemo(() => {
-    const totalInvested = pallets.reduce((s, p) => s + getPalletLandedCost(p), 0);
-    let grossRevenue = 0;
-    let soldCogs = 0;
+    const taxSummary = computeScheduleCSummary({
+      pallets,
+      items,
+      salesLedger,
+      mileageLogs,
+      taxReservePct: settings.taxReservePct || 28,
+      revenueBasis: 'auto',
+      taxYear: 'All',
+    });
+    const totalInvested = taxSummary.totalLotLandedPurchases;
     let projectedActiveValue = 0;
     let activeUnits = 0;
     let soldUnits = 0;
@@ -214,12 +223,6 @@ export default function DashboardView({
       const cogs = Number(item.costBasis) || 0;
       const resale = Number(item.resaleValue) || 0;
       if (item.status === 'Sold' || item.status === 'Installed') {
-        const unitSale =
-          item.soldPrice !== null && item.soldPrice !== undefined
-            ? Number(item.soldPrice)
-            : resale;
-        grossRevenue += unitSale * qty;
-        soldCogs += cogs * qty;
         soldUnits += qty;
       } else if (item.status === 'Active') {
         projectedActiveValue += resale * qty;
@@ -234,27 +237,14 @@ export default function DashboardView({
       }
     }
 
-    const totalOpEx = salesLedger.reduce(
-      (sum, e) =>
-        sum +
-        (Number(e.totalCcFees) || 0) +
-        (Number(e.totalConsFees) || 0) +
-        (Number(e.totalCommFees) || 0) +
-        (Number(e.totalRentExpenses) || 0) +
-        (Number(e.vipFee) || 0) +
-        (Number(e.suppliesExpense) || 0) +
-        (Number(e.totalOtherExpenses) || 0),
-      0
-    );
-
-    const trueNetProfit = grossRevenue - soldCogs - totalOpEx;
-
     return {
       totalInvested,
-      grossRevenue,
-      soldCogs,
-      totalOpEx,
-      trueNetProfit,
+      grossRevenue: taxSummary.grossReceiptsLine1,
+      revenueBasisUsed: taxSummary.revenueBasisUsed,
+      soldCogs: taxSummary.soldItemsLandedCogs,
+      totalOpEx: taxSummary.totalOperatingExpenses,
+      mileageDeduction: taxSummary.line9CarTruckMileage,
+      trueNetProfit: taxSummary.trueNetProfit,
       projectedActiveValue,
       activeUnits,
       soldUnits,
@@ -263,7 +253,7 @@ export default function DashboardView({
       shrinkageLoss,
       staleUnits,
     };
-  }, [pallets, items, salesLedger]);
+  }, [pallets, items, salesLedger, mileageLogs, settings.taxReservePct]);
 
   // Per-booth breakdown preserving exact booth tags ('713', '713-CRA', '713-LAF', custom, and Unassigned)
   const boothBreakdown = useMemo(() => {
@@ -1218,7 +1208,9 @@ export default function DashboardView({
           <div className="text-lg sm:text-xl font-mono font-bold text-lime-300 tabular-nums mt-1">
             {fmtUsd(kpis.grossRevenue)}
           </div>
-          <div className="text-[11px] text-slate-400 mt-0.5">{kpis.soldUnits} units sold</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            {kpis.soldUnits} sold · {kpis.revenueBasisUsed === 'statements' ? 'Statements' : 'Itemized'}
+          </div>
         </div>
 
         <div className="rounded-2xl border border-slate-800 bg-[#11182c] p-3.5">
@@ -1246,7 +1238,7 @@ export default function DashboardView({
             {fmtUsd(kpis.trueNetProfit)}
           </div>
           <div className="text-[11px] text-slate-300 mt-0.5">
-            After {fmtUsd(kpis.totalOpEx)} OpEx
+            After {fmtUsd(kpis.totalOpEx)} OpEx{kpis.mileageDeduction > 0 ? ' (incl. mileage)' : ''}
           </div>
         </div>
 
